@@ -71,7 +71,33 @@ resumo executivo gerado por IA; sem LLM, usa texto determinístico em PT.
 
 Conversa em português ou inglês: *"mostra o top 10 fornecedores por valor"*, *"adiciona uma coluna com o mês"*.
 Responde com transformação aplicada + pré-visualização + **fórmulas prontas a copiar (PT e EN)** e gera um
-workbook auto-atualizável (`tblDados` + KPIs vivos + folha de fórmulas).
+workbook auto-atualizável (`tblDados` + KPIs vivos + folha de fórmulas). O motor do Copiloto é a **cadeia
+de IA da plataforma**: NVIDIA NIM **Nemotron** (credencial encriptada na BD, slot `text` do AI Control
+Plane) → motor clássico (Ollama/openai-compatible) → regras determinísticas. O chip na resposta mostra
+sempre o motor usado ("IA · Nemotron (NVIDIA NIM)" / "IA · Ollama/…" / "regras") — sem motor configurado,
+o Excel Studio continua 100% funcional.
+
+### Comentário do Auditor (IA) — narrativas de auditoria no Excel Studio
+
+Os resultados **determinísticos** do Excel Auto (qualidade, risco, duplicados,
+fraccionamento, Benford, concentração), da **Reconciliação** (match rate, órfãos,
+diferenças) e da **Análise Comparativa** (deltas A→B, fornecedores novos/desaparecidos,
+documentos repetidos) são interpretados por IA — cadeia Nemotron → motor clássico —
+num comentário de auditoria com recomendações concretas:
+
+- **No ecrã**: card "Comentário do Auditor (IA)" no Excel Studio › Auto (análise,
+  reconciliação e comparação), com chip do motor + latência; a busca por IA corre em
+  paralelo e nunca bloqueia a análise (sem motor → nota discreta).
+- **No workbook**: os relatórios de 1 clique (Relatório Auto, Dossiê de Auditoria,
+  Reconciliação, Comparação) ganham a folha **"Comentário IA"** com o texto e a
+  identificação do motor (trilha de auditoria). Passar `ai=0` no POST desliga por pedido.
+- **Endpoint**: `POST /excel/ai/narrative` (`kind=auto|reconcile|compare`) devolve
+  `{available, text, provider, model, latency_ms}` — degradação graciosa garantida
+  (`available=false`), nunca derruba o fluxo. Timeout configurável:
+  `AUDIT_AI_NARRATIVE_TIMEOUT` (60 s por omissão).
+
+Princípio de factualidade: o prompt só contém factos calculados pelos motores — a IA
+interpreta, nunca inventa números.
 
 ### Copiloto Global — suporte em 3 camadas
 

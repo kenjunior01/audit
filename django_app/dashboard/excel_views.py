@@ -26,10 +26,16 @@ from .models import Transaction, Alert, AuditCase, ExcelImportJob
 from . import excel_service as es
 from . import excel_ai_service as ai
 from . import excel_auto_service as auto
+from . import excel_ai_narrative as xai
 
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+def _ai_enabled(request):
+    """AI narrativa ativa por omissão; ai=0 desliga (per-request)."""
+    return str(request.data.get("ai", "")).lower() not in ("0", "false", "no")
 
 
 def _auth_user_id(request):
@@ -197,14 +203,20 @@ def excel_auto(request):
 @permission_classes([IsViewerOrAbove])
 @parser_classes([MultiPartParser])
 def excel_auto_report(request):
-    """Relatório Premium (.xlsx) da análise Auto do ficheiro carregado."""
+    """Relatório Premium (.xlsx) da análise Auto do ficheiro carregado.
+    Comenta com IA (Nemotron) quando há motor disponível; ai=0 desliga."""
     try:
         files = _read_files(request, "file")
         if not files:
             return Response({"error": "Envie o ficheiro no campo 'file'."}, status=400)
         name, content = files[0]
         threshold = float(request.data.get("threshold", 10000) or 10000)
-        wb_bytes, fname = auto.build_auto_report(content, name, threshold=threshold)
+        analysis = auto.auto_analyze(content, name, threshold=threshold)
+        narrative = (xai.auto_narrative(analysis)
+                     if _ai_enabled(request) else None)
+        wb_bytes, fname = auto.build_auto_report(
+            content, name, threshold=threshold,
+            analysis=analysis, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -295,10 +307,18 @@ def excel_auto_reconcile_report(request):
         if err:
             return err
         content_a, name_a, content_b, name_b, df_b = args
+        tol = float(request.data.get("amount_tol", 0.01) or 0.01)
+        dtol = int(request.data.get("date_tol_days", 3) or 3)
+        result = auto.auto_reconcile(
+            content_a, name_a, content_b=content_b, name_b=name_b, df_b=df_b,
+            sheet=request.data.get("sheet") or None,
+            amount_tol=tol, date_tol_days=dtol)
+        narrative = (xai.reconcile_narrative(result)
+                     if _ai_enabled(request) else None)
         wb_bytes, fname = auto.build_reconcile_report(
             content_a, name_a, content_b=content_b, name_b=name_b, df_b=df_b,
-            amount_tol=float(request.data.get("amount_tol", 0.01) or 0.01),
-            date_tol_days=int(request.data.get("date_tol_days", 3) or 3))
+            amount_tol=tol, date_tol_days=dtol,
+            result=result, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -362,10 +382,17 @@ def excel_auto_compare_report(request):
                 {"error": "Envie o 2º ficheiro no campo 'file_b' (período novo)."},
                 status=400)
         name_b, content_b = files_b[0]
+        threshold = float(request.data.get("threshold", 10000.0) or 10000.0)
+        result = auto.auto_compare(content_a, name_a, content_b, name_b,
+                                   sheet=request.data.get("sheet") or None,
+                                   threshold=threshold)
+        narrative = (xai.compare_narrative(result)
+                     if _ai_enabled(request) else None)
         wb_bytes, fname = auto.build_compare_report(
             content_a, name_a, content_b, name_b,
             sheet=request.data.get("sheet") or None,
-            threshold=float(request.data.get("threshold", 10000.0) or 10000.0))
+            threshold=threshold,
+            result=result, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -395,9 +422,13 @@ def excel_auto_dossier(request):
         mode = (request.data.get("mode") or "skip").lower()
         user_id = _auth_user_id(request)
         role = getattr(getattr(request, "user", None), "role", "") or ""
+        analysis = auto.auto_analyze(content, name, threshold=threshold)
+        narrative = (xai.auto_narrative(analysis)
+                     if _ai_enabled(request) else None)
         wb_bytes, fname, meta = auto.build_dossier(
             content, name, threshold=threshold,
-            user_id=user_id, role=role, mode=mode)
+            user_id=user_id, role=role, mode=mode,
+            analysis=analysis, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -412,6 +443,72 @@ def excel_auto_dossier(request):
     except Exception as e:
         logger.exception("excel_auto_dossier failed")
         return Response({"error": f"Erro ao gerar o dossiê: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsViewerOrAbove])
+@parser_classes([MultiPartParser])
+def excel_ai_narrative(request):
+    """Comentário de auditoria (IA — cadeia NVIDIA Nemotron → motor clássico)
+    sobre a análise Auto, a reconciliação ou a comparação, para exibição no
+    Excel Studio. Nunca derruba o fluxo: sem motor → available=false.
+    Body (multipart):
+      kind=auto            → file (+threshold)
+      kind=reconcile       → file_a + file_b OU use_db_b=1 (+days_b) (+tolerâncias)
+      kind=compare         → file_a + file_b (+threshold)
+    Devolve {available, text, provider, model, latency_ms, kind}."""
+    kind = str(request.data.get("kind") or "auto").lower()
+    threshold = float(request.data.get("threshold", 10000) or 10000)
+    try:
+        if kind == "auto":
+            files = _read_files(request, "file")
+            if not files:
+                return Response({"error": "Envie o ficheiro no campo 'file'."}, status=400)
+            name, content = files[0]
+            nar = xai.auto_narrative(auto.auto_analyze(content, name,
+                                                       threshold=threshold))
+        elif kind == "reconcile":
+            args, _, err = _auto_reconcile_payload(request)
+            if err:
+                return err
+            content_a, name_a, content_b, name_b, df_b = args
+            nar = xai.reconcile_narrative(auto.auto_reconcile(
+                content_a, name_a, content_b=content_b, name_b=name_b, df_b=df_b,
+                sheet=request.data.get("sheet") or None,
+                amount_tol=float(request.data.get("amount_tol", 0.01) or 0.01),
+                date_tol_days=int(request.data.get("date_tol_days", 3) or 3)))
+        elif kind == "compare":
+            files = _read_files(request, "file_a")
+            if not files:
+                return Response({"error": "Envie o 1º ficheiro no campo 'file_a'."},
+                                status=400)
+            name_a, content_a = files[0]
+            files_b = _read_files(request, "file_b")
+            if not files_b:
+                return Response({"error": "Envie o 2º ficheiro no campo 'file_b'."},
+                                status=400)
+            name_b, content_b = files_b[0]
+            nar = xai.compare_narrative(auto.auto_compare(
+                content_a, name_a, content_b, name_b,
+                sheet=request.data.get("sheet") or None, threshold=threshold))
+        else:
+            return Response({"error": "kind deve ser auto|reconcile|compare."},
+                            status=400)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    except Exception as e:
+        logger.exception("excel_ai_narrative failed")
+        return Response({"error": f"Erro na narrativa IA: {e}"}, status=500)
+
+    if not nar:
+        return Response({"available": False, "kind": kind,
+                         "text": "", "provider": "", "model": "",
+                         "latency_ms": 0})
+    return Response({"available": True, "kind": nar.get("kind", kind),
+                     "text": nar.get("text", ""),
+                     "provider": nar.get("provider", ""),
+                     "model": nar.get("model", ""),
+                     "latency_ms": int(nar.get("latency_ms") or 0)})
 
 
 # ---------------------------------------------------------------------------
