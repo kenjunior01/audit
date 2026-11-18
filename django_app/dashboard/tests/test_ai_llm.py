@@ -42,7 +42,11 @@ class NvidiaChainTest(SimpleTestCase):
                          "Bearer nvapi-test")
         body = post.call_args.kwargs["json"]
         self.assertEqual(body["model"], "nvidia/nemotron-3-ultra-550b-a55b")
-        self.assertNotIn("chat_template_kwargs", body)  # reasoning desligado
+        # reasoning desligado → enable_thinking:false EXPLÍCITO (fix Task 45:
+        # sem o kwarg, o Nemotron liga o thinking de forma intermitente e
+        # devolve content vazio)
+        self.assertEqual(body.get("chat_template_kwargs"),
+                         {"enable_thinking": False})
 
     def test_nvidia_reasoning_flag_adds_chat_template_kwargs(self):
         response = Mock()
