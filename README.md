@@ -99,6 +99,37 @@ num comentário de auditoria com recomendações concretas:
 Princípio de factualidade: o prompt só contém factos calculados pelos motores — a IA
 interpreta, nunca inventa números.
 
+### Insights IA + Fórmula IA + Qualidade IA + Amostragem IA (Excel Studio × Nemotron)
+
+Sobre o mesmo princípio (evidência determinística → Nemotron interpreta → rede de
+segurança determinística com a MESMA estrutura; nunca falha), o Excel Studio tem
+quatro capacidades IA — todas `POST` com `file` (multipart) ou `use_db=1`:
+
+- **Insights IA** — `POST /excel/ai/insights`: Benford, duplicados, concentração de
+  fornecedores, valores redondos, weekend, materialidade → parecer `{summary,
+  insights[]}` com severidades coeridas (aliases PT/EN); `focus` prioriza o tema
+  do auditor. Sem motor → análise determinística (`engine='regras'`).
+- **Fórmula IA** — `POST /excel/ai/formula`: linguagem natural → fórmula real
+  PT-PT (`;`) + EN (`,`) consciente das colunas REAIS do ficheiro; colunas
+  fantasmas vêm sinalizadas em `warnings`; fallback pack semântico.
+- **Qualidade de Dados IA** — `POST /excel/ai/quality`: perfil coluna a coluna
+  (nulos por coluna, tipos mistos no Valor, datas não convertíveis/futuras,
+  espaços, variantes de escrita por acento/caixa, ids repetidos, negativos/zero,
+  multi-moeda) → parecer `{summary, findings[{title,severity,column,body,
+  evidence}]}`. A **nota de qualidade `clean_score` 0-100 é sempre calculada
+  dos sinais medidos — nunca pela IA**. Card "Qualidade de Dados IA" no
+  separador Auto, com badge da nota e chips de severidade.
+- **Amostragem IA** — `POST /excel/ai/sampling`: a **amostra é 100%
+  determinística e reprodutível (seed)** — baldes obrigatórios (acima da
+  materialidade, duplicados, weekend, valores redondos) + aleatório estratificado
+  com `random.Random(seed)`; a IA só escreve a justificação da estratégia e notas
+  de trabalho de campo, **nunca escolhe linhas**. Devolve `{sample[{row_no, ids,
+  vendor, amount, reasons}], buckets, coverage_rows_pct, coverage_value_pct}`.
+  Card "Amostragem IA" com tamanho/seed ajustáveis e tabela da amostra.
+
+Timeouts: `AUDIT_AI_INSIGHTS_TIMEOUT` (45 s por omissão) para os quatro endpoints.
+Nenhum acede à rede sem motor configurado — tudo cai na rede determinística.
+
 ### Copiloto Global — suporte em 3 camadas
 
 | Camada | Versão | Descrição |
