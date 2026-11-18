@@ -21,7 +21,7 @@ type Formula = {
   explanation: string; where: string; needs_365: boolean; column?: string | null
 }
 type CopilotResponse = {
-  intent: string; model_used: string; answer: string
+  intent: string; model_used: string; provider?: string; answer: string
   sheet?: string; source?: { type: string; name?: string }
   data_context?: { rows?: number; columns?: { name: string; type: string; null_pct?: number }[] }
   operations_applied: { op: string; detail: string }[]
@@ -247,7 +247,19 @@ function AssistantMessage({ data, lang, setLang, copied, copyFormula, onFollowup
           <Md text={data.answer} />
           <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-500">
             <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700">{data.intent}</span>
-            <span>{data.model_used}</span>
+            {data.provider === 'nvidia' || data.model_used?.startsWith('NVIDIA/') ? (
+              <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-950/60 border border-violet-800 text-violet-300">
+                <Sparkles className="w-3 h-3" /> IA · Nemotron (NVIDIA NIM)
+              </span>
+            ) : data.provider === 'primary' ? (
+              <span className="px-2 py-0.5 rounded-full bg-blue-950/60 border border-blue-800 text-blue-300">
+                IA · {data.model_used}
+              </span>
+            ) : (
+              <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-slate-400">
+                {data.model_used || 'regras'}
+              </span>
+            )}
             {data.sheet && <span>· folha: {data.sheet}</span>}
             {data.data_context?.rows !== undefined && <span>· {data.data_context.rows} linhas</span>}
           </div>

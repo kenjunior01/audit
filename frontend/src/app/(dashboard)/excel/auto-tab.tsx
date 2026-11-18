@@ -104,6 +104,12 @@ type CompareResult = {
   insights: string[]
 }
 
+// Narrativa de auditoria por IA (Nemotron → NIM, degradação graciosa)
+type AiNarrative = {
+  available: boolean; kind: string; text: string
+  provider: string; model: string; latency_ms: number
+}
+
 const fmt = (v: any) => new Intl.NumberFormat('pt-PT', { maximumFractionDigits: 2 }).format(Number(v) || 0)
 
 function CardHeader_({ title, icon }: { title: string; icon: React.ReactNode }) {
@@ -128,6 +134,60 @@ async function downloadPost(path: string, body: FormData, filename: string) {
   a.href = url; a.download = filename
   document.body.appendChild(a); a.click(); a.remove()
   URL.revokeObjectURL(url)
+}
+
+/**
+ * Comentário do Auditor (IA): narrativa escrita pela cadeia de motores
+ * (NVIDIA NIM Nemotron → motor local) sobre o resultado determinístico.
+ * Sem motor → nota discreta; nunca bloqueia o fluxo.
+ */
+function NarrativeCard({ nar, loading, title }: {
+  nar: AiNarrative | null; loading: boolean; title: string
+}) {
+  if (loading) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title={title} icon={<Sparkles className="w-4 h-4 text-violet-400" />} />
+        <CardContent className="pt-0 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" /> A gerar comentário com IA…
+        </CardContent>
+      </Card>
+    )
+  }
+  if (!nar) return null
+  if (!nar.available) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title={title} icon={<Sparkles className="w-4 h-4 text-slate-500" />} />
+        <CardContent className="pt-0">
+          <p className="text-xs text-slate-500">
+            IA indisponível neste momento — o comentário determinístico do motor
+            continua disponível acima e nos relatórios gerados.
+          </p>
+        </CardContent>
+      </Card>
+    )
+  }
+  const provLabel = nar.provider === 'nvidia' ? 'NVIDIA NIM'
+    : nar.provider === 'primary' ? 'Motor local' : nar.provider || 'IA'
+  return (
+    <Card className="bg-slate-900 border-violet-900/50">
+      <CardHeader_ title={title} icon={<Sparkles className="w-4 h-4 text-violet-400" />} />
+      <CardContent className="pt-0 space-y-2">
+        {nar.text.split('\n\n').filter(Boolean).map((par, i) => (
+          <p key={i} className="text-xs text-slate-200 leading-relaxed whitespace-pre-line">{par}</p>
+        ))}
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] text-slate-500">
+          <span className="px-2 py-0.5 rounded-full bg-violet-950/60 border border-violet-800 text-violet-300">
+            gerado por IA · {provLabel}
+          </span>
+          {nar.model && <span>{nar.model}</span>}
+          {nar.latency_ms > 0 && <span>· {nar.latency_ms} ms</span>}
+          <span>· confirme os factos no relatório antes de usar</span>
+        </div>
+      </CardContent>
+    </Card>
+  )
 }
 
 export default function AutoTab({ onAskCopilot, onGoImport }: {
@@ -155,15 +215,42 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
   const [alertStates, setAlertStates] = useState<Record<string, string>>({})
   const [alertBusy, setAlertBusy] = useState('')
   const [alertErr, setAlertErr] = useState('')
+  const [nar, setNar] = useState<AiNarrative | null>(null)
+  const [narLoading, setNarLoading] = useState(false)
+  const [recNar, setRecNar] = useState<AiNarrative | null>(null)
+  const [recNarLoading, setRecNarLoading] = useState(false)
+  const [cmpNar, setCmpNar] = useState<AiNarrative | null>(null)
+  const [cmpNarLoading, setCmpNarLoading] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const recInputRef = useRef<HTMLInputElement>(null)
   const cmpInputRef = useRef<HTMLInputElement>(null)
+
+  const fetchNarrative = async (
+    kind: 'auto' | 'reconcile' | 'compare',
+    fields: [string, string | Blob][],
+    set: (n: AiNarrative | null) => void,
+    setLoadingNar: (b: boolean) => void,
+  ) => {
+    setLoadingNar(true); set(null)
+    try {
+      const body = new FormData()
+      body.append('kind', kind)
+      for (const [k, v] of fields) body.append(k, v)
+      const r = await apiFetch('/excel/ai/narrative', { method: 'POST', body })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
+      set(data)
+    } catch {
+      set({ available: false, kind, text: '', provider: '', model: '', latency_ms: 0 })
+    } finally { setLoadingNar(false) }
+  }
 
   const analyze = async (f: File) => {
     setLoading(true); setError(''); setResult(null); setRec(null)
     setImportMsg(''); setDossMsg(''); setRecFileB(null)
     setCmp(null); setCmpFileB(null); setCmpError('')
     setAlertStates({}); setAlertErr('')
+    setRecNar(null); setCmpNar(null)
     try {
       const fd = new FormData(); fd.append('file', f)
       const r = await apiFetch('/excel/auto', { method: 'POST', body: fd })
@@ -171,6 +258,8 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
       if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
       setResult(data)
     } catch (e: any) { setError(e.message) } finally { setLoading(false) }
+    // Comentário IA em paralelo (não bloqueia a análise)
+    fetchNarrative('auto', [['file', f]], setNar, setNarLoading)
   }
 
   const onDrop = (e: React.DragEvent) => {
@@ -252,6 +341,11 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
       if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
       setRec(data)
     } catch (e: any) { setRecError(e.message) } finally { setRecLoading(false) }
+    // Comentário IA da reconciliação em paralelo
+    const fields: [string, string | Blob][] = [['file_a', file]]
+    if (useDb) fields.push(['use_db_b', '1'])
+    else if (fileB) fields.push(['file_b', fileB])
+    fetchNarrative('reconcile', fields, setRecNar, setRecNarLoading)
   }
 
   const doRecReport = async () => {
@@ -276,6 +370,9 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
       if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
       setCmp(data)
     } catch (e: any) { setCmpError(e.message) } finally { setCmpLoading(false) }
+    // Comentário IA da comparação em paralelo
+    fetchNarrative('compare', [['file_a', file], ['file_b', cmpFileB]],
+      setCmpNar, setCmpNarLoading)
   }
 
   const doCmpReport = async () => {
@@ -479,6 +576,9 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
             </Card>
           </div>
 
+          {/* Comentário do Auditor (IA — Nemotron via NVIDIA NIM) */}
+          <NarrativeCard nar={nar} loading={narLoading} title="Comentário do Auditor (IA)" />
+
           {/* Top fornecedores */}
           {result.top_vendors.length > 0 && (
             <Card className="bg-slate-900 border-slate-800">
@@ -612,6 +712,7 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
                       </p>
                     ))}
                   </div>
+                  <NarrativeCard nar={recNar} loading={recNarLoading} title="Comentário do Auditor (IA) — reconciliação" />
                   <button onClick={doRecReport} disabled={recLoading}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50">
                     <FileDown className="w-3.5 h-3.5" /> Descarregar relatório de reconciliação
@@ -721,6 +822,7 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
                       </p>
                     ))}
                   </div>
+                  <NarrativeCard nar={cmpNar} loading={cmpNarLoading} title="Comentário do Auditor (IA) — comparação" />
                   <button onClick={doCmpReport} disabled={cmpLoading}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50">
                     <FileDown className="w-3.5 h-3.5" /> Descarregar relatório comparativo

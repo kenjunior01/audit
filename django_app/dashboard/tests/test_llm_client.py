@@ -77,6 +77,8 @@ class OpenAICompatibleLlmTest(SimpleTestCase):
         self.assertEqual(get.call_args.args[0], "http://exaone:8080/v1/models")
 
     def test_excel_copilot_uses_openai_compatible_chat_endpoint(self):
+        """Sem NVIDIA (slot vazio), o Copiloto usa o provider clássico
+        openai-compatible da cadeia llm_client (URL e modelo corretos)."""
         response = Mock(status_code=200)
         response.json.return_value = {
             "choices": [{
@@ -85,10 +87,12 @@ class OpenAICompatibleLlmTest(SimpleTestCase):
                 }
             }]
         }
-        with patch.object(excel_ai_service, "LLM_API_STYLE", "openai-compatible"), \
-                patch.object(excel_ai_service, "OLLAMA_URL", "http://exaone:8080/v1"), \
-                patch("requests.post", return_value=response) as post:
-            result = excel_ai_service.call_ollama_plan(
+        with patch.object(llm_client, "NVIDIA_API_KEY", ""), \
+                patch.object(llm_client, "LLM_API_STYLE", "openai-compatible"), \
+                patch.object(llm_client, "LLM_BASE_URL", "http://exaone:8080/v1"), \
+                patch.object(llm_client, "LLM_MODEL", "exaone4.0-1.2b"), \
+                patch("dashboard.llm_client.requests.post", return_value=response) as post:
+            result = excel_ai_service.call_llm_plan(
                 "Explica estes dados",
                 {"rows": 2, "columns": []},
                 "Dados",
@@ -99,13 +103,19 @@ class OpenAICompatibleLlmTest(SimpleTestCase):
             post.call_args.args[0],
             "http://exaone:8080/v1/chat/completions",
         )
+        self.assertEqual(post.call_args.kwargs["json"]["model"],
+                         "exaone4.0-1.2b")
+        # meta da cadeia chega ao Copiloto (provider primary)
+        self.assertEqual(result["_meta"]["provider"], "primary")
 
     def test_excel_copilot_skips_groq_when_api_key_is_missing(self):
-        with patch.object(excel_ai_service, "LLM_API_STYLE", "openai-compatible"), \
-                patch.object(excel_ai_service, "OLLAMA_URL", "https://api.groq.com/openai/v1"), \
-                patch.object(excel_ai_service, "LLM_API_KEY", ""), \
-                patch("requests.post") as post:
-            result = excel_ai_service.call_ollama_plan(
+        """Groq sem key na cadeia → nenhuma chamada HTTP (guard na cadeia)."""
+        with patch.object(llm_client, "NVIDIA_API_KEY", ""), \
+                patch.object(llm_client, "LLM_API_STYLE", "openai-compatible"), \
+                patch.object(llm_client, "LLM_BASE_URL", "https://api.groq.com/openai/v1"), \
+                patch.object(llm_client, "LLM_API_KEY", ""), \
+                patch("dashboard.llm_client.requests.post") as post:
+            result = excel_ai_service.call_llm_plan(
                 "Explain this data",
                 {"rows": 2, "columns": []},
                 "Data",

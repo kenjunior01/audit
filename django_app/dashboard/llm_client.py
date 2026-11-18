@@ -154,6 +154,10 @@ def _nvidia_generate(prompt, *, timeout, temperature, max_tokens):
 
 def _primary_generate(prompt, *, timeout, temperature, max_tokens):
     if LLM_API_STYLE == "openai-compatible":
+        # Groq exige key — sem ela, saltar sem tentar HTTP (contrato histórico
+        # do Excel Copiloto, agora aplicado a toda a cadeia).
+        if "api.groq.com" in LLM_BASE_URL and not LLM_API_KEY:
+            raise ValueError("Groq configurado sem API key — provider saltado")
         response = requests.post(
             f"{LLM_BASE_URL}/chat/completions",
             headers=_openai_headers(LLM_API_KEY),

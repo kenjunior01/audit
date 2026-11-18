@@ -77,6 +77,24 @@ def _read_auto_frame(frames: dict, sheet: str = None, filename: str = ""):
         "Abra a aba Importar para associar as colunas manualmente.")
 
 
+def _ai_comment_sheet(narrative: dict) -> dict:
+    """Folha extra 'Comentário IA' a partir da narrativa gerada pela cadeia
+    de motores (Nemotron → primary). narrative=None → devolve None (a folha
+    não é adicionada — o workbook segue determinístico)."""
+    if not narrative or not narrative.get("text"):
+        return None
+    paras = [p.strip() for p in str(narrative["text"]).split("\n\n") if p.strip()]
+    rows = [{"Comentário IA": p} for p in paras]
+    prov = narrative.get("provider") or ""
+    model = narrative.get("model") or ""
+    lat = narrative.get("latency_ms") or 0
+    label = ({"nvidia": "NVIDIA NIM", "primary": "Motor local/configurado"}
+             .get(prov, prov or "IA"))
+    rows.append({"Comentário IA": ""})
+    rows.append({"Comentário IA": f"— gerado por IA: {label} · {model} · {lat} ms —"})
+    return {"name": "Comentário IA", "df": pd.DataFrame(rows)}
+
+
 def _fmt_eur(v) -> str:
     """Formato pt-PT para valores nos insights."""
     try:
@@ -425,10 +443,13 @@ def _quality_checks_df(quality: dict) -> pd.DataFrame:
     } for c in quality["checks"]])
 
 
-def build_auto_report(content: bytes, filename: str, threshold: float = 10000.0):
+def build_auto_report(content: bytes, filename: str, threshold: float = 10000.0,
+                      analysis: dict = None, ai_narrative: dict = None) -> tuple:
     """Workbook premium com Qualidade, Risco e análises do ficheiro carregado.
-    -> (bytes_xlsx, nome_ficheiro)."""
-    result = auto_analyze(content, filename, threshold=threshold)
+    `analysis` (opcional) reutiliza o resultado de auto_analyze já calculado
+    (evita reler o ficheiro); `ai_narrative` (opcional) adiciona a folha
+    'Comentário IA'. -> (bytes_xlsx, nome_ficheiro)."""
+    result = analysis or auto_analyze(content, filename, threshold=threshold)
     analyses, profile, quality = result["analyses"], result["profile"], result["quality"]
 
     frames = es.read_uploaded_file(content, filename)
@@ -437,6 +458,9 @@ def build_auto_report(content: bytes, filename: str, threshold: float = 10000.0)
     df = _auto_df_pt(std_rows)
 
     extra = [{"name": "Qualidade", "df": _quality_checks_df(quality)}]
+    ai_sheet = _ai_comment_sheet(ai_narrative)
+    if ai_sheet:
+        extra.append(ai_sheet)
     b = analyses.get("benford") or {}
     if b.get("applicable") and b.get("distribution"):
         extra.append({"name": "Benford",
@@ -545,11 +569,12 @@ def import_standardized(rows: list, name: str, uploaded_by: str,
 
 
 def build_dossier(content: bytes, filename: str, threshold: float = 10000.0,
-                  user_id: str = "", role: str = "", mode: str = "skip") -> tuple:
+                  user_id: str = "", role: str = "", mode: str = "skip",
+                  analysis: dict = None, ai_narrative: dict = None) -> tuple:
     """Dossiê de Auditoria de 1 clique: analisa → importa → painel REA →
-    workbook único (Dossiê, Painel, Qualidade, Benford, Duplicados,
-    Fraccionamento, Redondos, Dados). -> (bytes_xlsx, nome, meta)."""
-    result = auto_analyze(content, filename, threshold=threshold)
+    workbook único (Dossiê, Comentário IA, Painel, Qualidade, Benford,
+    Duplicados, Fraccionamento, Redondos, Dados). -> (bytes_xlsx, nome, meta)."""
+    result = analysis or auto_analyze(content, filename, threshold=threshold)
     analyses, profile, quality = result["analyses"], result["profile"], result["quality"]
 
     frames = es.read_uploaded_file(content, filename)
@@ -601,6 +626,9 @@ def build_dossier(content: bytes, filename: str, threshold: float = 10000.0,
         [{"Insight": x} for x in (panel.get("insights") or result["insights"][:5])])
 
     extra = [{"name": "Dossiê", "df": dossier_df}]
+    ai_sheet = _ai_comment_sheet(ai_narrative)
+    if ai_sheet:
+        extra.append(ai_sheet)
     if not painel_df.empty:
         extra.append({"name": "Painel", "df": painel_df})
     extra.append({"name": "Qualidade", "df": _quality_checks_df(quality)})
@@ -743,11 +771,15 @@ def build_reconcile_report(content_a: bytes, name_a: str,
                            content_b: bytes = None, name_b: str = None,
                            df_b: pd.DataFrame = None,
                            amount_tol: float = 0.01,
-                           date_tol_days: int = 3) -> tuple:
-    """Workbook da reconciliação Auto (Sumário + Conciliadas + Só em A + Só em B).
-    -> (bytes_xlsx, nome_ficheiro)."""
-    r = auto_reconcile(content_a, name_a, content_b=content_b, name_b=name_b,
-                       df_b=df_b, amount_tol=amount_tol, date_tol_days=date_tol_days)
+                           date_tol_days: int = 3,
+                           result: dict = None,
+                           ai_narrative: dict = None) -> tuple:
+    """Workbook da reconciliação Auto (Sumário + Conciliadas + Só em A + Só em B
+    + Comentário IA quando houver narrativa). `result` (opcional) reutiliza o
+    dict de auto_reconcile já calculado. -> (bytes_xlsx, nome_ficheiro)."""
+    r = result or auto_reconcile(content_a, name_a, content_b=content_b,
+                                 name_b=name_b, df_b=df_b, amount_tol=amount_tol,
+                                 date_tol_days=date_tol_days)
     s = r["summary"]
 
     matches_df = pd.DataFrame(r["matches"]) if r["matches"] else pd.DataFrame(
@@ -763,6 +795,9 @@ def build_reconcile_report(content_a: bytes, name_a: str,
 
     extra = [{"name": "Só em A", "df": only_a_df},
              {"name": "Só em B", "df": only_b_df}]
+    ai_sheet = _ai_comment_sheet(ai_narrative)
+    if ai_sheet:
+        extra.append(ai_sheet)
 
     pie_df = pd.DataFrame({
         "Resultado": ["Conciliadas", "Só em A", "Só em B"],
@@ -973,11 +1008,15 @@ def auto_compare(content_a: bytes, name_a: str,
 def build_compare_report(content_a: bytes, name_a: str,
                          content_b: bytes, name_b: str,
                          sheet: str = None,
-                         threshold: float = 10000.0) -> tuple:
+                         threshold: float = 10000.0,
+                         result: dict = None,
+                         ai_narrative: dict = None) -> tuple:
     """Workbook da Análise Comparativa (Sumário + Variação por fornecedor +
-    Novos/Desaparecidos + Repetidos + Padrões). -> (bytes_xlsx, nome)."""
-    r = auto_compare(content_a, name_a, content_b, name_b,
-                     sheet=sheet, threshold=threshold)
+    Novos/Desaparecidos + Repetidos + Padrões + Comentário IA quando houver
+    narrativa). `result` (opcional) reutiliza o dict de auto_compare já
+    calculado. -> (bytes_xlsx, nome)."""
+    r = result or auto_compare(content_a, name_a, content_b, name_b,
+                               sheet=sheet, threshold=threshold)
     ov, v, p = r["overview"], r["vendors"], r["patterns"]
 
     main_df = pd.DataFrame(v["deltas"]).rename(columns={
@@ -1028,12 +1067,13 @@ def build_compare_report(content_a: bytes, name_a: str,
         },
         charts=[{"type": "bar", "title": "Top 10 variações por fornecedor",
                  "df": top_chart}],
-        extra_sheets=[
+        extra_sheets=[e for e in (
             {"name": "Novos fornecedores", "df": novos_df},
             {"name": "Sem movimentos em B", "df": fora_df},
             {"name": "Documentos repetidos", "df": rep_df},
             {"name": "Padrões", "df": padroes_df},
-        ],
+            _ai_comment_sheet(ai_narrative),
+        ) if e is not None],
     )
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M")
     return wb, f"Comparacao_Auto_{stamp}.xlsx"
