@@ -28,6 +28,7 @@ from . import excel_ai_service as ai
 from . import excel_auto_service as auto
 from . import excel_ai_narrative as xai
 from . import excel_ai_insights as xins
+from . import excel_ai_quality as xq
 
 logger = logging.getLogger(__name__)
 
@@ -577,6 +578,71 @@ def excel_ai_insights(request):
     except Exception as e:
         logger.exception("excel_ai_insights failed")
         return Response({"error": f"Erro nos insights IA: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_quality(request):
+    """Qualidade de Dados IA sobre um ficheiro ou a base de dados.
+    Perfil coluna a coluna determinístico (nulos, tipos mistos, datas não
+    convertidas, espaços, variantes de categoria, ids duplicados,
+    negativos/zero, multi-moeda) → Nemotron escreve o parecer (JSON
+    {summary, findings[]}) → severidades coeridas; qualquer falha cai na
+    rede determinística (engine='regras') — nunca falha. clean_score
+    (0-100) é sempre calculado dos sinais, nunca pela IA.
+    Body (multipart): file OU use_db=1 (+days); sheet/mapping (opcional).
+    Devolve {engine, summary, findings[{title,severity,column,body,
+    evidence}], provider, model, latency_ms, rows, columns, clean_score,
+    source}."""
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
+        out = xq.ai_quality(df, headers)
+        out["source"] = source
+        return Response(out)
+    except Exception as e:
+        logger.exception("excel_ai_quality failed")
+        return Response({"error": f"Erro na qualidade IA: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_sampling(request):
+    """Amostragem IA de auditoria sobre um ficheiro ou a base de dados.
+    A amostra é 100% determinística e reprodutível (seed): baldes
+    obrigatórios (acima da materialidade, duplicados, weekend, valores
+    redondos) + resto por sorteio estratificado. A IA (Nemotron) só
+    escreve a justificação da estratégia e notas de campo — nunca escolhe
+    linhas; sem motor, o texto sai determinístico (engine='regras').
+    Body (multipart): file OU use_db=1 (+days); size (default 15, máx 60);
+    seed (default 7); sheet/mapping (opcional).
+    Devolve {engine, method, summary, notes, sample[{row_no, transaction_id,
+    vendor, category, timestamp, status, amount, reasons}], buckets, size,
+    seed, coverage_rows_pct, coverage_value_pct, provider, model,
+    latency_ms, rows, source}."""
+    try:
+        size = int(request.data.get("size", 15) or 15)
+    except (TypeError, ValueError):
+        size = 15
+    try:
+        seed = int(request.data.get("seed", 7) or 7)
+    except (TypeError, ValueError):
+        seed = 7
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
+        out = xq.ai_sampling(df, headers, size=size, seed=seed)
+        out["source"] = source
+        return Response(out)
+    except Exception as e:
+        logger.exception("excel_ai_sampling failed")
+        return Response({"error": f"Erro na amostragem IA: {e}"}, status=500)
 
 
 @api_view(["POST"])
