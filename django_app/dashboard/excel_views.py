@@ -27,6 +27,7 @@ from . import excel_service as es
 from . import excel_ai_service as ai
 from . import excel_auto_service as auto
 from . import excel_ai_narrative as xai
+from . import excel_ai_insights as xins
 
 logger = logging.getLogger(__name__)
 
@@ -509,6 +510,105 @@ def excel_ai_narrative(request):
                      "provider": nar.get("provider", ""),
                      "model": nar.get("model", ""),
                      "latency_ms": int(nar.get("latency_ms") or 0)})
+
+
+def _df_for_ai(request):
+    """DataFrame canônico para os endpoints IA: file (multipart) OU use_db=1.
+    Devolve (df, headers, source_label) ou levanta ValueError (→ 400)."""
+    use_db = str(request.data.get("use_db", "")).lower() in ("1", "true", "yes")
+    if use_db:
+        df = _transactions_dataframe(
+            days=int(request.data.get("days", 365) or 365))
+        if df.empty:
+            raise ValueError("Sem transações na base para o período escolhido.")
+        return df, {}, "base de dados"
+    files = _read_files(request, "file")
+    if not files:
+        raise ValueError("Envie o ficheiro no campo 'file' (ou use use_db=1).")
+    name, content = files[0]
+    try:
+        frames = es.read_uploaded_file(content, name)
+        sheet = request.data.get("sheet") or None
+        df, _sheet_name, _mapping, headers = ai._read_std_frame(
+            frames, sheet, request.data.get("mapping"))
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001 — ficheiro ilegível/corrupido → 400
+        raise ValueError(
+            f"Não consegui ler o ficheiro '{name}' como Excel/CSV válido "
+            f"({type(e).__name__}). Verifique o ficheiro ou o mapeamento na "
+            "aba Importar.")
+    if df.empty:
+        import pandas as _pd
+        cols = ", ".join(str(c) for c in
+                         list(frames.get(_sheet_name, _pd.DataFrame()).columns)[:8]) \
+            if _sheet_name in frames else "—"
+        raise ValueError("Não consegui ler linhas válidas desta folha "
+                         f"(colunas detetadas: {cols}). Ajuste o mapeamento na "
+                         "aba Importar ou escolha outra folha.")
+    return df, headers, name
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_insights(request):
+    """Insights de auditoria por IA sobre um ficheiro ou a base de dados.
+    Evidência numérica calculada pelos motores determinísticos → Nemotron
+    (cadeia NVIDIA NIM → clássico) → JSON {summary, insights[]}; qualquer
+    falha cai na rede determinística (engine='regras') — nunca falha.
+    Body (multipart): file OU use_db=1 (+days); focus (opcional);
+    threshold (materialidade, default 10000); sheet/mapping (opcional).
+    Devolve {engine, summary, insights[{title,severity,body,evidence}],
+             provider, model, latency_ms, rows, focus}."""
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    focus = str(request.data.get("focus") or "").strip()[:200] or None
+    try:
+        threshold = float(request.data.get("threshold", 10000) or 10000)
+    except (TypeError, ValueError):
+        threshold = 10000.0
+    try:
+        out = xins.ai_insights(df, headers, focus=focus, threshold=threshold)
+        out["source"] = source
+        return Response(out)
+    except Exception as e:
+        logger.exception("excel_ai_insights failed")
+        return Response({"error": f"Erro nos insights IA: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_formula(request):
+    """Fórmula real PT-PT (';') + EN (',') a partir de linguagem natural,
+    consciente das colunas REAIS do ficheiro (ou da base de dados).
+    Nemotron via cadeia; sem motor → pack semântico determinístico
+    (engine='regras'). Colunas fantasmas vêm sinalizadas em 'warnings'.
+    Body (multipart): file OU use_db=1 (+days); question (obrigatório);
+    sheet/mapping (opcional).
+    Devolve {engine, question, formula_pt, formula_en, explanation, where,
+             needs_365, warnings, provider, model, latency_ms, columns}."""
+    question = (request.data.get("question") or "").strip()
+    if not question:
+        return Response({"error": "Envie o pedido no campo 'question'."}, status=400)
+    if len(question) > 600:
+        return Response({"error": "Pedido demasiado longo (máx. 600 caracteres)."}, status=400)
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
+        out = xins.ai_formula(question, df, headers)
+        out["source"] = source
+        return Response(out)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    except Exception as e:
+        logger.exception("excel_ai_formula failed")
+        return Response({"error": f"Erro na fórmula IA: {e}"}, status=500)
 
 
 # ---------------------------------------------------------------------------
