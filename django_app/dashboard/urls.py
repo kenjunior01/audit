@@ -7,7 +7,9 @@ from .excel_views import (excel_preview, excel_import, excel_analyze, excel_reco
                           excel_assistant, excel_assistant_apply, excel_auto, excel_auto_report,
                           excel_sample, excel_auto_reconcile, excel_auto_reconcile_report,
                           excel_auto_compare, excel_auto_compare_report,
-                          excel_auto_dossier)
+                          excel_auto_dossier, excel_ai_narrative,
+                          excel_ai_insights, excel_ai_formula,
+                          excel_ai_quality, excel_ai_sampling)
 from .copilot_views import (copilot_chat, copilot_briefing, copilot_stream,
                             copilot_feedback, copilot_insights,
                             copilot_feedback_stats, copilot_digest,
@@ -122,6 +124,11 @@ urlpatterns = [
     path('excel/auto/compare', excel_auto_compare, name='excel_auto_compare'),
     path('excel/auto/compare/report', excel_auto_compare_report, name='excel_auto_compare_report'),
     path('excel/auto/dossier', excel_auto_dossier, name='excel_auto_dossier'),
+    path('excel/ai/narrative', excel_ai_narrative, name='excel_ai_narrative'),
+    path('excel/ai/insights', excel_ai_insights, name='excel_ai_insights'),
+    path('excel/ai/formula', excel_ai_formula, name='excel_ai_formula'),
+    path('excel/ai/quality', excel_ai_quality, name='excel_ai_quality'),
+    path('excel/ai/sampling', excel_ai_sampling, name='excel_ai_sampling'),
     path('excel/sample', excel_sample, name='excel_sample'),
     path('excel/preview', excel_preview, name='excel_preview'),
     path('excel/import', excel_import, name='excel_import'),

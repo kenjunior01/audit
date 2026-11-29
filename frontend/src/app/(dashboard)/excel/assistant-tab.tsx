@@ -13,6 +13,7 @@ import { Card, CardContent } from "@/components/ui/card"
 import {
   Sparkles, Upload, Loader2, Send, Copy, Check, Download,
   BarChart3, PieChart, LineChart, LayoutDashboard, Sigma, X, Database,
+  AlertTriangle,
 } from 'lucide-react'
 
 type Formula = {
@@ -21,7 +22,7 @@ type Formula = {
   explanation: string; where: string; needs_365: boolean; column?: string | null
 }
 type CopilotResponse = {
-  intent: string; model_used: string; answer: string
+  intent: string; model_used: string; provider?: string; answer: string
   sheet?: string; source?: { type: string; name?: string }
   data_context?: { rows?: number; columns?: { name: string; type: string; null_pct?: number }[] }
   operations_applied: { op: string; detail: string }[]
@@ -32,6 +33,15 @@ type CopilotResponse = {
   followups: string[]
 }
 type Message = { role: 'user' | 'assistant'; content: string; data?: CopilotResponse }
+
+// Fórmula IA (NL → fórmula real PT/EN; fallback pack semântico)
+type AiFormulaResult = {
+  engine: 'ia' | 'regras'; question: string
+  formula_pt: string; formula_en: string
+  explanation: string; where: string; needs_365: boolean
+  warnings: string[]; provider: string; model: string; latency_ms: number
+  columns?: string[]; source?: string
+}
 
 const QUICK_PROMPTS = [
   'Sugere fórmulas para tornar o ficheiro automático',
@@ -62,6 +72,10 @@ export default function AssistantTab({ initialFile }: { initialFile?: File | nul
   const [lang, setLang] = useState<'pt' | 'en'>('pt')
   const [copied, setCopied] = useState('')
   const [applying, setApplying] = useState(false)
+  const [fQ, setFQ] = useState('')
+  const [fRes, setFRes] = useState<AiFormulaResult | null>(null)
+  const [fLoading, setFLoading] = useState(false)
+  const [fError, setFError] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
   const hasFile = !!file || useDb
@@ -128,6 +142,25 @@ export default function AssistantTab({ initialFile }: { initialFile?: File | nul
     } catch { /* clipboard indisponível */ }
   }
 
+  const runFormula = async () => {
+    const q = fQ.trim()
+    if (!q || fLoading) return
+    if (!hasFile) { setFError('Carregue primeiro um ficheiro (ou use a base de dados).'); return }
+    setFError(''); setFLoading(true)
+    try {
+      const fd = new FormData()
+      fd.append('question', q)
+      if (useDb) fd.append('use_db', '1')
+      else if (file) fd.append('file', file)
+      const r = await apiFetch('/excel/ai/formula', { method: 'POST', body: fd })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
+      setFRes(data)
+    } catch (e: any) {
+      setFError(e.message); setFRes(null)
+    } finally { setFLoading(false) }
+  }
+
   return (
     <div className="space-y-4">
       {/* Barra de fonte de dados */}
@@ -150,6 +183,69 @@ export default function AssistantTab({ initialFile }: { initialFile?: File | nul
             <Database className="w-4 h-4" /> Usar base de dados
           </button>
           <span className="text-xs text-slate-500 ml-auto">Pergunte o que quer fazer com os dados — o Copiloto responde e transforma</span>
+        </CardContent>
+      </Card>
+
+      {/* Fórmula IA — linguagem natural → fórmula real PT/EN */}
+      <Card className="bg-slate-900 border-slate-800">
+        <CardContent className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Sigma className="w-4 h-4 text-fuchsia-400" />
+            <p className="text-sm font-medium text-slate-200">Fórmula IA</p>
+            <span className="text-[11px] text-slate-500">descreva o cálculo — recebe fórmula real PT-PT/EN, consciente das colunas do ficheiro</span>
+          </div>
+          <div className="flex gap-2">
+            <input value={fQ} onChange={e => setFQ(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); runFormula() } }}
+              placeholder={hasFile ? 'Ex.: total por fornecedor com alerta para valores acima de 10000…' : 'Carregue um ficheiro primeiro…'}
+              disabled={!hasFile || fLoading}
+              className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-fuchsia-500 disabled:opacity-50" />
+            <button onClick={runFormula} disabled={!hasFile || fLoading || !fQ.trim()}
+              className="px-4 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 text-white disabled:opacity-40">
+              {fLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+            </button>
+          </div>
+          {fError && <div className="rounded-lg p-2.5 text-sm bg-red-950/50 text-red-300 border border-red-800">{fError}</div>}
+          {fRes && (
+            <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {fRes.engine === 'ia' ? (
+                    <span className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-fuchsia-950/60 border border-fuchsia-800 text-fuchsia-300">
+                      <Sparkles className="w-3 h-3" /> IA · {fRes.provider === 'nvidia' ? 'Nemotron (NVIDIA NIM)' : fRes.provider}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-slate-400">
+                      pack semântico (IA indisponível)
+                    </span>
+                  )}
+                  {fRes.needs_365 && <span className="text-[10px] px-1.5 py-0.5 rounded border bg-amber-950 text-amber-300 border-amber-800">Excel 365</span>}
+                  {fRes.latency_ms > 0 && <span className="text-[10px] text-slate-500">{fRes.latency_ms} ms</span>}
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="flex text-[11px] rounded-lg overflow-hidden border border-slate-700">
+                    <button onClick={() => setLang('pt')} className={lang === 'pt' ? 'px-2.5 py-1 bg-fuchsia-600 text-white' : 'px-2.5 py-1 text-slate-400 hover:bg-slate-800'}>PT-PT</button>
+                    <button onClick={() => setLang('en')} className={lang === 'en' ? 'px-2.5 py-1 bg-fuchsia-600 text-white' : 'px-2.5 py-1 text-slate-400 hover:bg-slate-800'}>English</button>
+                  </div>
+                  <button onClick={() => copyFormula('formula-ia', lang === 'pt' ? fRes.formula_pt : fRes.formula_en)}
+                    className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300">
+                    {copied === 'formula-ia' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copied === 'formula-ia' ? 'Copiado' : 'Copiar'}
+                  </button>
+                </div>
+              </div>
+              <code className="block text-[12px] leading-relaxed bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-emerald-300 overflow-x-auto whitespace-pre-wrap">
+                {lang === 'pt' ? fRes.formula_pt : fRes.formula_en}
+              </code>
+              {fRes.warnings.length > 0 && fRes.warnings.map((w, i) => (
+                <div key={i} className="flex items-start gap-2 text-xs text-amber-300 bg-amber-950/40 border border-amber-800 rounded-lg px-3 py-2">
+                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {w}
+                </div>
+              ))}
+              <p className="text-xs text-slate-400">{fRes.explanation}</p>
+              <p className="text-[11px] text-slate-500">Onde usar: {fRes.where}</p>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -247,7 +343,19 @@ function AssistantMessage({ data, lang, setLang, copied, copyFormula, onFollowup
           <Md text={data.answer} />
           <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-500">
             <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700">{data.intent}</span>
-            <span>{data.model_used}</span>
+            {data.provider === 'nvidia' || data.model_used?.startsWith('NVIDIA/') ? (
+              <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-950/60 border border-violet-800 text-violet-300">
+                <Sparkles className="w-3 h-3" /> IA · Nemotron (NVIDIA NIM)
+              </span>
+            ) : data.provider === 'primary' ? (
+              <span className="px-2 py-0.5 rounded-full bg-blue-950/60 border border-blue-800 text-blue-300">
+                IA · {data.model_used}
+              </span>
+            ) : (
+              <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-slate-400">
+                {data.model_used || 'regras'}
+              </span>
+            )}
             {data.sheet && <span>· folha: {data.sheet}</span>}
             {data.data_context?.rows !== undefined && <span>· {data.data_context.rows} linhas</span>}
           </div>

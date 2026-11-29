@@ -37,7 +37,8 @@ import numpy as np
 import pandas as pd
 
 from . import excel_service as es
-from .llm_client import LLM_API_KEY, openai_compatible_headers
+from . import llm_client
+from .llm_client import LLM_API_KEY, openai_compatible_headers  # retro-compat
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,10 @@ OLLAMA_URL = os.environ.get(
 LLM_API_STYLE = os.environ.get("AUDIT_LLM_API_STYLE", "ollama").lower()
 OLLAMA_MODEL = os.environ.get("AUDIT_OLLAMA_MODEL", "deepseek-r1:1.5b")
 OLLAMA_TIMEOUT = float(os.environ.get("AUDIT_OLLAMA_TIMEOUT", "25"))
+
+# Timeout dedicado do Copiloto contra a cadeia NIM (Nemotron responde tipicamente
+# em 3-15 s para o plano JSON; 40 s cobre picos com reasoning desligado).
+COPILOT_LLM_TIMEOUT = float(os.environ.get("AUDIT_COPILOT_LLM_TIMEOUT", "40"))
 
 # Rótulos canônicos usados no workbook gerado e nas fórmulas (fallback
 # quando não conhecemos os cabeçalhos originais do utilizador).
@@ -144,9 +149,9 @@ def semantic_roles(df: pd.DataFrame) -> dict:
 
 
 def build_llm_context(ctx: dict, sheet_name: str, question: str) -> str:
-    """Schema compacto e legível para o prompt do LLM."""
-    lines = [f"FOLHA: {sheet_name} | LINHAS: {ctx['rows']}"]
-    for c in ctx["columns"]:
+    """Schema compacto e legível para o prompt do LLM. Tolerante a ctx vazio."""
+    lines = [f"FOLHA: {sheet_name} | LINHAS: {ctx.get('rows', 0)}"]
+    for c in ctx.get("columns") or []:
         bits = [f"{c['name']} ({c['type']})"]
         if c["type"] == "numeric":
             bits.append(f"soma={c.get('sum', 0):.2f} média={c.get('mean', 0):.2f} max={c.get('max', 0):.2f}")
@@ -955,14 +960,13 @@ def _strip_think(text: str) -> str:
     return text.strip()
 
 
-def call_ollama_plan(question: str, ctx: dict, sheet_name: str,
-                     history: list = None) -> dict:
-    """Pede o plano JSON ao Ollama. Devolve dict validado ou None."""
-    if LLM_API_STYLE == "openai-compatible" and \
-            "api.groq.com" in OLLAMA_URL and not LLM_API_KEY:
-        return None
+def call_llm_plan(question: str, ctx: dict, sheet_name: str,
+                  history: list = None) -> dict:
+    """Pede o plano JSON ao motor LLM da plataforma — cadeia NVIDIA NIM
+    (Nemotron, credencial encriptada na BD) → provider clássico (Ollama/
+    openai-compatible). Devolve dict validado com `_meta` (provider/modelo/
+    latência) ou None (sem motor, falha, JSON inválido). Nunca lança."""
     try:
-        import requests
         context = build_llm_context(ctx, sheet_name, question)
         hist = ""
         for m in (history or [])[-4:]:
@@ -971,36 +975,9 @@ def call_ollama_plan(question: str, ctx: dict, sheet_name: str,
         prompt = (SYSTEM_PROMPT + "\n\nESQUEMA DOS DADOS:\n" + context
                   + ("\nCONVERSA ANTERIOR:" + hist if hist else "")
                   + "\n\nJSON:")
-        if LLM_API_STYLE == "openai-compatible":
-            headers = openai_compatible_headers()
-            api_key = LLM_API_KEY
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            resp = requests.post(
-                f"{OLLAMA_URL.rstrip('/')}/chat/completions",
-                headers=headers,
-                json={
-                    "model": OLLAMA_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.1,
-                    "max_tokens": 700,
-                },
-                timeout=OLLAMA_TIMEOUT,
-            )
-        else:
-            resp = requests.post(
-                f"{OLLAMA_URL.rstrip('/')}/api/generate",
-                json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
-                      "options": {"temperature": 0.1, "num_predict": 700}},
-                timeout=OLLAMA_TIMEOUT)
-        if resp.status_code != 200:
-            logger.info("copilot LLM http %s", resp.status_code)
-            return None
-        if LLM_API_STYLE == "openai-compatible":
-            choices = resp.json().get("choices") or []
-            raw = choices[0].get("message", {}).get("content", "") if choices else ""
-        else:
-            raw = resp.json().get("response", "")
+        raw, meta = llm_client.generate_meta(
+            prompt, timeout=COPILOT_LLM_TIMEOUT, temperature=0.1,
+            max_tokens=700)
         raw = _strip_think(raw)
         start, end = raw.find("{"), raw.rfind("}")
         if start < 0 or end <= start:
@@ -1009,7 +986,7 @@ def call_ollama_plan(question: str, ctx: dict, sheet_name: str,
         if not isinstance(plan, dict):
             return None
         answer = str(plan.get("answer") or "").strip()
-        return {
+        out = {
             "intent": str(plan.get("intent") or "explain")[:40],
             "answer": answer[:2500],
             "operations": plan.get("operations") if isinstance(plan.get("operations"), list) else [],
@@ -1018,9 +995,20 @@ def call_ollama_plan(question: str, ctx: dict, sheet_name: str,
             "formulas": [str(f)[:500] for f in plan.get("formulas", [])[:4]]
                         if isinstance(plan.get("formulas"), list) else [],
         }
+        if isinstance(meta, dict) and meta.get("provider"):
+            out["_meta"] = {"provider": str(meta.get("provider")),
+                            "model": str(meta.get("model") or ""),
+                            "latency_ms": int(meta.get("latency_ms") or 0)}
+        return out
     except Exception as e:
         logger.info("copilot LLM indisponível: %s", e)
         return None
+
+
+def call_ollama_plan(question: str, ctx: dict, sheet_name: str,
+                     history: list = None) -> dict:
+    """Retro-compat: alias de call_llm_plan (cadeia NIM → primary)."""
+    return call_llm_plan(question, ctx, sheet_name, history)
 
 
 def _validate_ops(ops: list, df: pd.DataFrame) -> list:
@@ -1076,16 +1064,30 @@ def _chat_core(df: pd.DataFrame, sheet_name: str, headers: dict,
     df = df.copy()
     ctx = describe_frame(df)
     rule = rule_plan(question, ctx, headers)
-    llm = call_ollama_plan(question, ctx, sheet_name, history)
+    llm = call_llm_plan(question, ctx, sheet_name, history)
 
     model_used = "rule-engine"
+    llm_provider = ""
     answer = rule["answer"]
     followups = rule["followups"]
     intent = rule["intent"]
     ops = rule["operations"]
 
     if llm:
-        model_used = f"Ollama/{OLLAMA_MODEL}"
+        meta = llm.pop("_meta", None) or {}
+        prov = str(meta.get("provider") or "")
+        llm_provider = prov
+        # nome de exibição: "NVIDIA/nemotron-3-ultra-…" (sem prefixo de org)
+        raw_model = str(meta.get("model") or "")
+        model_disp = raw_model.rsplit("/", 1)[-1] if raw_model else ""
+        if prov == "nvidia":
+            model_used = f"NVIDIA/{model_disp or 'Nemotron'}"
+        elif prov == "primary":
+            model_used = f"Ollama/{model_disp or OLLAMA_MODEL}"
+        elif prov:
+            model_used = f"{prov}/{model_disp}"
+        else:
+            model_used = f"LLM/{model_disp or 'desconhecido'}"
         validated = _validate_ops(llm["operations"], df)
         if llm["answer"] and len(llm["answer"]) >= 40:
             answer = llm["answer"]
@@ -1123,6 +1125,7 @@ def _chat_core(df: pd.DataFrame, sheet_name: str, headers: dict,
     return {
         "intent": intent,
         "model_used": model_used,
+        "provider": llm_provider,
         "answer": answer,
         "sheet": sheet_name,
         "data_context": ctx,
@@ -1184,7 +1187,7 @@ def chat(file_content: bytes, filename: str, question: str,
     if df.empty:
         cols = ", ".join(str(c) for c in list(frames.get(sheet_name, pd.DataFrame()).columns)[:8]) or "—"
         return {
-            "intent": "explain", "model_used": "rule-engine",
+            "intent": "explain", "model_used": "rule-engine", "provider": "",
             "answer": "Não consegui ler linhas válidas desta folha com o "
                       "mapeamento automático. Verifique se a folha escolhida "
                       "contém pelo menos **Valor** e **Data** (sem títulos antes "

@@ -2,10 +2,12 @@
 
 Providers (ordem de prioridade da cadeia, `auto` por omissão):
 1. nvidia  — NVIDIA NIM (OpenAI-compatible, integrate.api.nvidia.com), ativo
-             quando AUDIT_NVIDIA_API_KEY (ou NVIDIA_API_KEY) definida. Suporta
-             reasoning do Nemotron (AUDIT_LLM_REASONING=true →
-             chat_template_kwargs.enable_thinking); o raciocínio
-             (reasoning_content) é descartado — só a resposta final regressa.
+             quando AUDIT_NVIDIA_API_KEY (ou NVIDIA_API_KEY) definida. Envia
+             SEMPRE chat_template_kwargs.enable_thinking (false por omissão;
+             AUDIT_LLM_REASONING=true liga) — sem isto o Nemotron liga o
+             reasoning de forma intermitente e o thinking consome o
+             max_tokens → content vazio. O raciocínio (reasoning_content) é
+             descartado — só a resposta final regressa.
 2. primary — provider clássico configurado com AUDIT_LLM_API_STYLE:
              'openai-compatible' (Groq/EXAONE/vLLM/qualquer API estilo OpenAI)
              ou 'ollama' (local, AUDIT_LLM_BASE_URL/OLLAMA_URL).
@@ -136,8 +138,10 @@ def _nvidia_generate(prompt, *, timeout, temperature, max_tokens):
         "max_tokens": max_tokens,
         "stream": False,
     }
-    if NVIDIA_REASONING:
-        body["chat_template_kwargs"] = {"enable_thinking": True}
+    # enable_thinking EXPLÍCITO (fix do Task 43, re-landado no Task 45):
+    # sem isto, o Nemotron liga o reasoning de forma intermitente e o thinking
+    # consome o max_tokens inteiro → content vazio (não-determinístico).
+    body["chat_template_kwargs"] = {"enable_thinking": bool(NVIDIA_REASONING)}
     response = requests.post(
         f"{cfg['base_url']}/chat/completions",
         headers=_openai_headers(cfg["api_key"]),
@@ -154,6 +158,10 @@ def _nvidia_generate(prompt, *, timeout, temperature, max_tokens):
 
 def _primary_generate(prompt, *, timeout, temperature, max_tokens):
     if LLM_API_STYLE == "openai-compatible":
+        # Groq exige key — sem ela, saltar sem tentar HTTP (contrato histórico
+        # do Excel Copiloto, agora aplicado a toda a cadeia).
+        if "api.groq.com" in LLM_BASE_URL and not LLM_API_KEY:
+            raise ValueError("Groq configurado sem API key — provider saltado")
         response = requests.post(
             f"{LLM_BASE_URL}/chat/completions",
             headers=_openai_headers(LLM_API_KEY),
@@ -262,8 +270,7 @@ def _nvidia_generate_stream(prompt, *, timeout, temperature, max_tokens):
         "max_tokens": max_tokens,
         "stream": True,
     }
-    if NVIDIA_REASONING:
-        body["chat_template_kwargs"] = {"enable_thinking": True}
+    body["chat_template_kwargs"] = {"enable_thinking": bool(NVIDIA_REASONING)}
     response = requests.post(
         f"{cfg['base_url']}/chat/completions",
         headers=_openai_headers(cfg["api_key"]),

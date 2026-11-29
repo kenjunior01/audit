@@ -33,6 +33,9 @@ jobs:
       - name: Testes (suítes explícitas)
         run: |
           python manage.py test \
+            dashboard.tests.test_excel_ai_narrative \
+            dashboard.tests.test_excel_ai_insights \
+            dashboard.tests.test_excel_ai_quality \
             dashboard.tests.test_excel_auto \
             dashboard.tests.test_seed_demo \
             dashboard.tests.test_copilot_v9 \

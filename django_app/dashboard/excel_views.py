@@ -26,10 +26,18 @@ from .models import Transaction, Alert, AuditCase, ExcelImportJob
 from . import excel_service as es
 from . import excel_ai_service as ai
 from . import excel_auto_service as auto
+from . import excel_ai_narrative as xai
+from . import excel_ai_insights as xins
+from . import excel_ai_quality as xq
 
 logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+def _ai_enabled(request):
+    """AI narrativa ativa por omissão; ai=0 desliga (per-request)."""
+    return str(request.data.get("ai", "")).lower() not in ("0", "false", "no")
 
 
 def _auth_user_id(request):
@@ -197,14 +205,20 @@ def excel_auto(request):
 @permission_classes([IsViewerOrAbove])
 @parser_classes([MultiPartParser])
 def excel_auto_report(request):
-    """Relatório Premium (.xlsx) da análise Auto do ficheiro carregado."""
+    """Relatório Premium (.xlsx) da análise Auto do ficheiro carregado.
+    Comenta com IA (Nemotron) quando há motor disponível; ai=0 desliga."""
     try:
         files = _read_files(request, "file")
         if not files:
             return Response({"error": "Envie o ficheiro no campo 'file'."}, status=400)
         name, content = files[0]
         threshold = float(request.data.get("threshold", 10000) or 10000)
-        wb_bytes, fname = auto.build_auto_report(content, name, threshold=threshold)
+        analysis = auto.auto_analyze(content, name, threshold=threshold)
+        narrative = (xai.auto_narrative(analysis)
+                     if _ai_enabled(request) else None)
+        wb_bytes, fname = auto.build_auto_report(
+            content, name, threshold=threshold,
+            analysis=analysis, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -295,10 +309,18 @@ def excel_auto_reconcile_report(request):
         if err:
             return err
         content_a, name_a, content_b, name_b, df_b = args
+        tol = float(request.data.get("amount_tol", 0.01) or 0.01)
+        dtol = int(request.data.get("date_tol_days", 3) or 3)
+        result = auto.auto_reconcile(
+            content_a, name_a, content_b=content_b, name_b=name_b, df_b=df_b,
+            sheet=request.data.get("sheet") or None,
+            amount_tol=tol, date_tol_days=dtol)
+        narrative = (xai.reconcile_narrative(result)
+                     if _ai_enabled(request) else None)
         wb_bytes, fname = auto.build_reconcile_report(
             content_a, name_a, content_b=content_b, name_b=name_b, df_b=df_b,
-            amount_tol=float(request.data.get("amount_tol", 0.01) or 0.01),
-            date_tol_days=int(request.data.get("date_tol_days", 3) or 3))
+            amount_tol=tol, date_tol_days=dtol,
+            result=result, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -362,10 +384,17 @@ def excel_auto_compare_report(request):
                 {"error": "Envie o 2º ficheiro no campo 'file_b' (período novo)."},
                 status=400)
         name_b, content_b = files_b[0]
+        threshold = float(request.data.get("threshold", 10000.0) or 10000.0)
+        result = auto.auto_compare(content_a, name_a, content_b, name_b,
+                                   sheet=request.data.get("sheet") or None,
+                                   threshold=threshold)
+        narrative = (xai.compare_narrative(result)
+                     if _ai_enabled(request) else None)
         wb_bytes, fname = auto.build_compare_report(
             content_a, name_a, content_b, name_b,
             sheet=request.data.get("sheet") or None,
-            threshold=float(request.data.get("threshold", 10000.0) or 10000.0))
+            threshold=threshold,
+            result=result, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -395,9 +424,13 @@ def excel_auto_dossier(request):
         mode = (request.data.get("mode") or "skip").lower()
         user_id = _auth_user_id(request)
         role = getattr(getattr(request, "user", None), "role", "") or ""
+        analysis = auto.auto_analyze(content, name, threshold=threshold)
+        narrative = (xai.auto_narrative(analysis)
+                     if _ai_enabled(request) else None)
         wb_bytes, fname, meta = auto.build_dossier(
             content, name, threshold=threshold,
-            user_id=user_id, role=role, mode=mode)
+            user_id=user_id, role=role, mode=mode,
+            analysis=analysis, ai_narrative=narrative)
         return HttpResponse(
             wb_bytes,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -412,6 +445,236 @@ def excel_auto_dossier(request):
     except Exception as e:
         logger.exception("excel_auto_dossier failed")
         return Response({"error": f"Erro ao gerar o dossiê: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsViewerOrAbove])
+@parser_classes([MultiPartParser])
+def excel_ai_narrative(request):
+    """Comentário de auditoria (IA — cadeia NVIDIA Nemotron → motor clássico)
+    sobre a análise Auto, a reconciliação ou a comparação, para exibição no
+    Excel Studio. Nunca derruba o fluxo: sem motor → available=false.
+    Body (multipart):
+      kind=auto            → file (+threshold)
+      kind=reconcile       → file_a + file_b OU use_db_b=1 (+days_b) (+tolerâncias)
+      kind=compare         → file_a + file_b (+threshold)
+    Devolve {available, text, provider, model, latency_ms, kind}."""
+    kind = str(request.data.get("kind") or "auto").lower()
+    threshold = float(request.data.get("threshold", 10000) or 10000)
+    try:
+        if kind == "auto":
+            files = _read_files(request, "file")
+            if not files:
+                return Response({"error": "Envie o ficheiro no campo 'file'."}, status=400)
+            name, content = files[0]
+            nar = xai.auto_narrative(auto.auto_analyze(content, name,
+                                                       threshold=threshold))
+        elif kind == "reconcile":
+            args, _, err = _auto_reconcile_payload(request)
+            if err:
+                return err
+            content_a, name_a, content_b, name_b, df_b = args
+            nar = xai.reconcile_narrative(auto.auto_reconcile(
+                content_a, name_a, content_b=content_b, name_b=name_b, df_b=df_b,
+                sheet=request.data.get("sheet") or None,
+                amount_tol=float(request.data.get("amount_tol", 0.01) or 0.01),
+                date_tol_days=int(request.data.get("date_tol_days", 3) or 3)))
+        elif kind == "compare":
+            files = _read_files(request, "file_a")
+            if not files:
+                return Response({"error": "Envie o 1º ficheiro no campo 'file_a'."},
+                                status=400)
+            name_a, content_a = files[0]
+            files_b = _read_files(request, "file_b")
+            if not files_b:
+                return Response({"error": "Envie o 2º ficheiro no campo 'file_b'."},
+                                status=400)
+            name_b, content_b = files_b[0]
+            nar = xai.compare_narrative(auto.auto_compare(
+                content_a, name_a, content_b, name_b,
+                sheet=request.data.get("sheet") or None, threshold=threshold))
+        else:
+            return Response({"error": "kind deve ser auto|reconcile|compare."},
+                            status=400)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    except Exception as e:
+        logger.exception("excel_ai_narrative failed")
+        return Response({"error": f"Erro na narrativa IA: {e}"}, status=500)
+
+    if not nar:
+        return Response({"available": False, "kind": kind,
+                         "text": "", "provider": "", "model": "",
+                         "latency_ms": 0})
+    return Response({"available": True, "kind": nar.get("kind", kind),
+                     "text": nar.get("text", ""),
+                     "provider": nar.get("provider", ""),
+                     "model": nar.get("model", ""),
+                     "latency_ms": int(nar.get("latency_ms") or 0)})
+
+
+def _df_for_ai(request):
+    """DataFrame canônico para os endpoints IA: file (multipart) OU use_db=1.
+    Devolve (df, headers, source_label) ou levanta ValueError (→ 400)."""
+    use_db = str(request.data.get("use_db", "")).lower() in ("1", "true", "yes")
+    if use_db:
+        df = _transactions_dataframe(
+            days=int(request.data.get("days", 365) or 365))
+        if df.empty:
+            raise ValueError("Sem transações na base para o período escolhido.")
+        return df, {}, "base de dados"
+    files = _read_files(request, "file")
+    if not files:
+        raise ValueError("Envie o ficheiro no campo 'file' (ou use use_db=1).")
+    name, content = files[0]
+    try:
+        frames = es.read_uploaded_file(content, name)
+        sheet = request.data.get("sheet") or None
+        df, _sheet_name, _mapping, headers = ai._read_std_frame(
+            frames, sheet, request.data.get("mapping"))
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001 — ficheiro ilegível/corrupido → 400
+        raise ValueError(
+            f"Não consegui ler o ficheiro '{name}' como Excel/CSV válido "
+            f"({type(e).__name__}). Verifique o ficheiro ou o mapeamento na "
+            "aba Importar.")
+    if df.empty:
+        import pandas as _pd
+        cols = ", ".join(str(c) for c in
+                         list(frames.get(_sheet_name, _pd.DataFrame()).columns)[:8]) \
+            if _sheet_name in frames else "—"
+        raise ValueError("Não consegui ler linhas válidas desta folha "
+                         f"(colunas detetadas: {cols}). Ajuste o mapeamento na "
+                         "aba Importar ou escolha outra folha.")
+    return df, headers, name
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_insights(request):
+    """Insights de auditoria por IA sobre um ficheiro ou a base de dados.
+    Evidência numérica calculada pelos motores determinísticos → Nemotron
+    (cadeia NVIDIA NIM → clássico) → JSON {summary, insights[]}; qualquer
+    falha cai na rede determinística (engine='regras') — nunca falha.
+    Body (multipart): file OU use_db=1 (+days); focus (opcional);
+    threshold (materialidade, default 10000); sheet/mapping (opcional).
+    Devolve {engine, summary, insights[{title,severity,body,evidence}],
+             provider, model, latency_ms, rows, focus}."""
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    focus = str(request.data.get("focus") or "").strip()[:200] or None
+    try:
+        threshold = float(request.data.get("threshold", 10000) or 10000)
+    except (TypeError, ValueError):
+        threshold = 10000.0
+    try:
+        out = xins.ai_insights(df, headers, focus=focus, threshold=threshold)
+        out["source"] = source
+        return Response(out)
+    except Exception as e:
+        logger.exception("excel_ai_insights failed")
+        return Response({"error": f"Erro nos insights IA: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_quality(request):
+    """Qualidade de Dados IA sobre um ficheiro ou a base de dados.
+    Perfil coluna a coluna determinístico (nulos, tipos mistos, datas não
+    convertidas, espaços, variantes de categoria, ids duplicados,
+    negativos/zero, multi-moeda) → Nemotron escreve o parecer (JSON
+    {summary, findings[]}) → severidades coeridas; qualquer falha cai na
+    rede determinística (engine='regras') — nunca falha. clean_score
+    (0-100) é sempre calculado dos sinais, nunca pela IA.
+    Body (multipart): file OU use_db=1 (+days); sheet/mapping (opcional).
+    Devolve {engine, summary, findings[{title,severity,column,body,
+    evidence}], provider, model, latency_ms, rows, columns, clean_score,
+    source}."""
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
+        out = xq.ai_quality(df, headers)
+        out["source"] = source
+        return Response(out)
+    except Exception as e:
+        logger.exception("excel_ai_quality failed")
+        return Response({"error": f"Erro na qualidade IA: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_sampling(request):
+    """Amostragem IA de auditoria sobre um ficheiro ou a base de dados.
+    A amostra é 100% determinística e reprodutível (seed): baldes
+    obrigatórios (acima da materialidade, duplicados, weekend, valores
+    redondos) + resto por sorteio estratificado. A IA (Nemotron) só
+    escreve a justificação da estratégia e notas de campo — nunca escolhe
+    linhas; sem motor, o texto sai determinístico (engine='regras').
+    Body (multipart): file OU use_db=1 (+days); size (default 15, máx 60);
+    seed (default 7); sheet/mapping (opcional).
+    Devolve {engine, method, summary, notes, sample[{row_no, transaction_id,
+    vendor, category, timestamp, status, amount, reasons}], buckets, size,
+    seed, coverage_rows_pct, coverage_value_pct, provider, model,
+    latency_ms, rows, source}."""
+    try:
+        size = int(request.data.get("size", 15) or 15)
+    except (TypeError, ValueError):
+        size = 15
+    try:
+        seed = int(request.data.get("seed", 7) or 7)
+    except (TypeError, ValueError):
+        seed = 7
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
+        out = xq.ai_sampling(df, headers, size=size, seed=seed)
+        out["source"] = source
+        return Response(out)
+    except Exception as e:
+        logger.exception("excel_ai_sampling failed")
+        return Response({"error": f"Erro na amostragem IA: {e}"}, status=500)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuditorOrAdmin])
+@parser_classes([MultiPartParser])
+def excel_ai_formula(request):
+    """Fórmula real PT-PT (';') + EN (',') a partir de linguagem natural,
+    consciente das colunas REAIS do ficheiro (ou da base de dados).
+    Nemotron via cadeia; sem motor → pack semântico determinístico
+    (engine='regras'). Colunas fantasmas vêm sinalizadas em 'warnings'.
+    Body (multipart): file OU use_db=1 (+days); question (obrigatório);
+    sheet/mapping (opcional).
+    Devolve {engine, question, formula_pt, formula_en, explanation, where,
+             needs_365, warnings, provider, model, latency_ms, columns}."""
+    question = (request.data.get("question") or "").strip()
+    if not question:
+        return Response({"error": "Envie o pedido no campo 'question'."}, status=400)
+    if len(question) > 600:
+        return Response({"error": "Pedido demasiado longo (máx. 600 caracteres)."}, status=400)
+    try:
+        df, headers, source = _df_for_ai(request)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
+        out = xins.ai_formula(question, df, headers)
+        out["source"] = source
+        return Response(out)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    except Exception as e:
+        logger.exception("excel_ai_formula failed")
+        return Response({"error": f"Erro na fórmula IA: {e}"}, status=500)
 
 
 # ---------------------------------------------------------------------------

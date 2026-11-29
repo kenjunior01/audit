@@ -88,6 +88,14 @@ const LEVEL_STYLE: Record<string, string> = {
   warn: 'border-amber-700 bg-amber-950/50 text-amber-200',
   high: 'border-red-700 bg-red-950/50 text-red-200',
 }
+const SEV_STYLE: Record<string, string> = {
+  critico: 'border-red-800 bg-red-950/60 text-red-300',
+  aviso: 'border-amber-800 bg-amber-950/60 text-amber-300',
+  info: 'border-sky-800 bg-sky-950/60 text-sky-300',
+}
+const SEV_LABEL: Record<string, string> = {
+  critico: 'crítico', aviso: 'aviso', info: 'info',
+}
 
 type CmpVendor = { vendor: string; a: number; b: number; delta: number; pct: number }
 type CmpRep = { id: string; vendor_a: string; vendor_b: string
@@ -102,6 +110,47 @@ type CompareResult = {
   repeated_ids: { count: number; rows: CmpRep[] }
   verdict: string; level: string; message: string
   insights: string[]
+}
+
+// Narrativa de auditoria por IA (Nemotron → NIM, degradação graciosa)
+type AiNarrative = {
+  available: boolean; kind: string; text: string
+  provider: string; model: string; latency_ms: number
+}
+
+// Insights IA (Nemotron sobre evidência dos motores; fallback determinístico)
+type AiInsight = {
+  title: string; severity: 'critico' | 'aviso' | 'info'
+  body: string; evidence: string
+}
+type AiInsightsResult = {
+  engine: 'ia' | 'regras'; summary: string; insights: AiInsight[]
+  provider: string; model: string; latency_ms: number
+  rows: number; source?: string
+}
+// Qualidade de Dados IA (perfil determinístico coluna a coluna + parecer Nemotron)
+type AiFinding = {
+  title: string; severity: 'critico' | 'aviso' | 'info'
+  column: string; body: string; evidence: string
+}
+type AiQualityResult = {
+  engine: 'ia' | 'regras'; summary: string; findings: AiFinding[]
+  provider: string; model: string; latency_ms: number
+  rows: number; clean_score: number; source?: string
+}
+// Amostragem IA (amostra determinística com seed + justificação Nemotron)
+type SmpRow = {
+  row_no: number; transaction_id: string; vendor: string
+  category: string; timestamp: string; status: string
+  amount: number | null; reasons: string[]
+}
+type AiSamplingResult = {
+  engine: 'ia' | 'regras'; summary: string; notes: string
+  sample: SmpRow[]; buckets: Record<string, number>
+  size: number; seed: number
+  coverage_rows_pct: number; coverage_value_pct: number
+  provider: string; model: string; latency_ms: number
+  rows: number; source?: string
 }
 
 const fmt = (v: any) => new Intl.NumberFormat('pt-PT', { maximumFractionDigits: 2 }).format(Number(v) || 0)
@@ -130,6 +179,358 @@ async function downloadPost(path: string, body: FormData, filename: string) {
   URL.revokeObjectURL(url)
 }
 
+/**
+ * Comentário do Auditor (IA): narrativa escrita pela cadeia de motores
+ * (NVIDIA NIM Nemotron → motor local) sobre o resultado determinístico.
+ * Sem motor → nota discreta; nunca bloqueia o fluxo.
+ */
+function NarrativeCard({ nar, loading, title }: {
+  nar: AiNarrative | null; loading: boolean; title: string
+}) {
+  if (loading) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title={title} icon={<Sparkles className="w-4 h-4 text-violet-400" />} />
+        <CardContent className="pt-0 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" /> A gerar comentário com IA…
+        </CardContent>
+      </Card>
+    )
+  }
+  if (!nar) return null
+  if (!nar.available) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title={title} icon={<Sparkles className="w-4 h-4 text-slate-500" />} />
+        <CardContent className="pt-0">
+          <p className="text-xs text-slate-500">
+            IA indisponível neste momento — o comentário determinístico do motor
+            continua disponível acima e nos relatórios gerados.
+          </p>
+        </CardContent>
+      </Card>
+    )
+  }
+  const provLabel = nar.provider === 'nvidia' ? 'NVIDIA NIM'
+    : nar.provider === 'primary' ? 'Motor local' : nar.provider || 'IA'
+  return (
+    <Card className="bg-slate-900 border-violet-900/50">
+      <CardHeader_ title={title} icon={<Sparkles className="w-4 h-4 text-violet-400" />} />
+      <CardContent className="pt-0 space-y-2">
+        {nar.text.split('\n\n').filter(Boolean).map((par, i) => (
+          <p key={i} className="text-xs text-slate-200 leading-relaxed whitespace-pre-line">{par}</p>
+        ))}
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] text-slate-500">
+          <span className="px-2 py-0.5 rounded-full bg-violet-950/60 border border-violet-800 text-violet-300">
+            gerado por IA · {provLabel}
+          </span>
+          {nar.model && <span>{nar.model}</span>}
+          {nar.latency_ms > 0 && <span>· {nar.latency_ms} ms</span>}
+          <span>· confirme os factos no relatório antes de usar</span>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
+ * Insights IA (Nemotron): interpretação da evidência calculada pelos motores
+ * (Benford, duplicados, concentração…). Sem motor → o backend devolve a
+ * análise determinística (engine='regras') — a carta nunca fica vazia.
+ */
+function InsightsCard({ res, loading, onRun }: {
+  res: AiInsightsResult | null; loading: boolean; onRun: () => void
+}) {
+  if (loading) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title="Insights IA (Nemotron)" icon={<Sparkles className="w-4 h-4 text-violet-400" />} />
+        <CardContent className="pt-0 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" /> A cruzar evidência dos motores com IA…
+        </CardContent>
+      </Card>
+    )
+  }
+  if (!res) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title="Insights IA (Nemotron)" icon={<Sparkles className="w-4 h-4 text-slate-500" />} />
+        <CardContent className="pt-0 flex flex-wrap items-center gap-3">
+          <button onClick={onRun}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium">
+            <Sparkles className="w-3.5 h-3.5" /> Aprofundar com IA
+          </button>
+          <span className="text-[11px] text-slate-500">
+            Interpretação dos sinais já calculados (Benford, duplicados, concentração) — cita apenas números verdadeiros.
+          </span>
+        </CardContent>
+      </Card>
+    )
+  }
+  const isIa = res.engine === 'ia'
+  const provLabel = res.provider === 'nvidia' ? 'NVIDIA NIM'
+    : res.provider === 'primary' ? 'Motor local' : res.provider || 'IA'
+  return (
+    <Card className={`bg-slate-900 ${isIa ? 'border-violet-900/50' : 'border-slate-800'}`}>
+      <CardHeader_ title="Insights IA (Nemotron)"
+        icon={<Sparkles className={`w-4 h-4 ${isIa ? 'text-violet-400' : 'text-slate-500'}`} />} />
+      <CardContent className="pt-0 space-y-3">
+        <p className="text-xs text-slate-200 leading-relaxed">{res.summary}</p>
+        {res.insights.map((i, k) => (
+          <div key={k} className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`text-[10px] px-1.5 py-0.5 rounded border ${SEV_STYLE[i.severity] || SEV_STYLE.info}`}>
+                {SEV_LABEL[i.severity] || i.severity}
+              </span>
+              <span className="text-xs font-medium text-slate-200">{i.title}</span>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">{i.body}</p>
+            {i.evidence && <p className="text-[11px] text-slate-500">Evidência: {i.evidence}</p>}
+          </div>
+        ))}
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] text-slate-500">
+          {isIa ? (
+            <span className="px-2 py-0.5 rounded-full bg-violet-950/60 border border-violet-800 text-violet-300">
+              gerado por IA · {provLabel}
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-slate-400">
+              motor determinístico (IA indisponível)
+            </span>
+          )}
+          {res.model && <span>{res.model}</span>}
+          {res.latency_ms > 0 && <span>· {res.latency_ms} ms</span>}
+          <span>· {res.rows} linhas analisadas</span>
+          <span>· confirme os factos antes de decidir</span>
+          <button onClick={onRun} disabled={loading}
+            className="ml-auto text-[11px] text-slate-400 hover:text-violet-300 underline underline-offset-2">
+            Reanalisar
+          </button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
+ * Qualidade de Dados IA (Nemotron): parecer sobre o perfil determinístico
+ * coluna a coluna (nulos, tipos mistos, datas inválidas, variantes, ids
+ * duplicados). clean_score é sempre calculado no backend, nunca pela IA.
+ */
+function QualityCard({ res, loading, onRun }: {
+  res: AiQualityResult | null; loading: boolean; onRun: () => void
+}) {
+  if (loading) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title="Qualidade de Dados IA (Nemotron)" icon={<CheckCircle2 className="w-4 h-4 text-emerald-400" />} />
+        <CardContent className="pt-0 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" /> A perfilar colunas e cruzar com IA…
+        </CardContent>
+      </Card>
+    )
+  }
+  if (!res) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title="Qualidade de Dados IA (Nemotron)" icon={<CheckCircle2 className="w-4 h-4 text-slate-500" />} />
+        <CardContent className="pt-0 flex flex-wrap items-center gap-3">
+          <button onClick={onRun}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">
+            <CheckCircle2 className="w-3.5 h-3.5" /> Avaliar qualidade dos dados
+          </button>
+          <span className="text-[11px] text-slate-500">
+            Perfil coluna a coluna: nulos, tipos mistos, datas inválidas, variantes de escrita, ids duplicados — parecer IA sobre factos medidos.
+          </span>
+        </CardContent>
+      </Card>
+    )
+  }
+  const isIa = res.engine === 'ia'
+  const provLabel = res.provider === 'nvidia' ? 'NVIDIA NIM'
+    : res.provider === 'primary' ? 'Motor local' : res.provider || 'IA'
+  const score = res.clean_score ?? 0
+  const scoreCls = score >= 85 ? 'text-emerald-300 border-emerald-800 bg-emerald-950/60'
+    : score >= 60 ? 'text-amber-300 border-amber-800 bg-amber-950/60'
+    : 'text-red-300 border-red-800 bg-red-950/60'
+  return (
+    <Card className={`bg-slate-900 ${isIa ? 'border-emerald-900/50' : 'border-slate-800'}`}>
+      <CardHeader_ title="Qualidade de Dados IA (Nemotron)"
+        icon={<CheckCircle2 className={`w-4 h-4 ${isIa ? 'text-emerald-400' : 'text-slate-500'}`} />} />
+      <CardContent className="pt-0 space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={`text-xs font-semibold px-2 py-0.5 rounded border ${scoreCls}`}>
+            nota {score}/100
+          </span>
+          <span className="text-[11px] text-slate-500">{res.rows} linhas · {res.findings.length} achado(s)</span>
+        </div>
+        <p className="text-xs text-slate-200 leading-relaxed">{res.summary}</p>
+        {res.findings.map((fd, k) => (
+          <div key={k} className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`text-[10px] px-1.5 py-0.5 rounded border ${SEV_STYLE[fd.severity] || SEV_STYLE.info}`}>
+                {SEV_LABEL[fd.severity] || fd.severity}
+              </span>
+              <span className="text-xs font-medium text-slate-200">{fd.title}</span>
+              {fd.column && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400">
+                  {fd.column}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">{fd.body}</p>
+            {fd.evidence && <p className="text-[11px] text-slate-500">Evidência: {fd.evidence}</p>}
+          </div>
+        ))}
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] text-slate-500">
+          {isIa ? (
+            <span className="px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-800 text-emerald-300">
+              parecer por IA · {provLabel}
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-slate-400">
+              motor determinístico (IA indisponível)
+            </span>
+          )}
+          {res.model && <span>{res.model}</span>}
+          {res.latency_ms > 0 && <span>· {res.latency_ms} ms</span>}
+          <span>· limpar os achados críticos antes de analisar</span>
+          <button onClick={onRun} disabled={loading}
+            className="ml-auto text-[11px] text-slate-400 hover:text-emerald-300 underline underline-offset-2">
+            Reavaliar
+          </button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
+ * Amostragem IA: a amostra é 100% determinística (seed reprodutível) com
+ * baldes obrigatórios (materialidade, duplicados, weekend, redondos) —
+ * a IA só escreve a justificação da estratégia e notas de campo.
+ */
+function SamplingCard({ res, loading, size, seed, onSize, onSeed, onRun }: {
+  res: AiSamplingResult | null; loading: boolean
+  size: number; seed: number
+  onSize: (n: number) => void; onSeed: (n: number) => void; onRun: () => void
+}) {
+  const inputCls = 'w-16 px-2 py-1 rounded bg-slate-950 border border-slate-700 text-xs text-slate-200'
+  if (loading) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title="Amostragem IA" icon={<ArrowLeftRight className="w-4 h-4 text-cyan-400" />} />
+        <CardContent className="pt-0 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" /> A montar a amostra e a justificação…
+        </CardContent>
+      </Card>
+    )
+  }
+  if (!res) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardHeader_ title="Amostragem IA" icon={<ArrowLeftRight className="w-4 h-4 text-slate-500" />} />
+        <CardContent className="pt-0 flex flex-wrap items-center gap-3">
+          <label className="text-[11px] text-slate-400 flex items-center gap-1.5">
+            Tamanho
+            <input type="number" min={1} max={60} value={size}
+              onChange={e => onSize(Number(e.target.value) || 15)}
+              className={inputCls} />
+          </label>
+          <label className="text-[11px] text-slate-400 flex items-center gap-1.5">
+            Seed
+            <input type="number" min={1} value={seed}
+              onChange={e => onSeed(Number(e.target.value) || 7)}
+              className={inputCls} />
+          </label>
+          <button onClick={onRun}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium">
+            <ArrowLeftRight className="w-3.5 h-3.5" /> Gerar amostra
+          </button>
+          <span className="text-[11px] text-slate-500">
+            Baldes obrigatórios (materialidade, duplicados, weekend, redondos) + aleatório estratificado — reprodutível com o mesmo seed.
+          </span>
+        </CardContent>
+      </Card>
+    )
+  }
+  const isIa = res.engine === 'ia'
+  const provLabel = res.provider === 'nvidia' ? 'NVIDIA NIM'
+    : res.provider === 'primary' ? 'Motor local' : res.provider || 'IA'
+  return (
+    <Card className={`bg-slate-900 ${isIa ? 'border-cyan-900/50' : 'border-slate-800'}`}>
+      <CardHeader_ title="Amostragem IA"
+        icon={<ArrowLeftRight className={`w-4 h-4 ${isIa ? 'text-cyan-400' : 'text-slate-500'}`} />} />
+      <CardContent className="pt-0 space-y-3">
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="px-2 py-0.5 rounded border border-slate-700 bg-slate-950 text-slate-300">
+            {res.sample.length} linha(s) de {res.rows}
+          </span>
+          <span className="px-2 py-0.5 rounded border border-slate-700 bg-slate-950 text-slate-300">
+            {res.coverage_rows_pct}% das linhas
+          </span>
+          <span className="px-2 py-0.5 rounded border border-slate-700 bg-slate-950 text-slate-300">
+            {res.coverage_value_pct}% do valor
+          </span>
+          <span className="px-2 py-0.5 rounded border border-slate-700 bg-slate-950 text-slate-400">
+            seed {res.seed}
+          </span>
+        </div>
+        <p className="text-xs text-slate-200 leading-relaxed">{res.summary}</p>
+        {res.notes && (
+          <p className="text-xs text-slate-400 leading-relaxed border-l-2 border-slate-700 pl-3">
+            {res.notes}
+          </p>
+        )}
+        {res.sample.length > 0 && (
+          <div className="rounded-lg border border-slate-800 overflow-hidden">
+            <div className="max-h-72 overflow-y-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-950 sticky top-0">
+                  <tr className="text-left text-slate-400">
+                    <th className="px-2 py-1.5 font-medium">#</th>
+                    <th className="px-2 py-1.5 font-medium">Doc</th>
+                    <th className="px-2 py-1.5 font-medium">Fornecedor</th>
+                    <th className="px-2 py-1.5 font-medium text-right">Valor</th>
+                    <th className="px-2 py-1.5 font-medium">Motivo(s)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {res.sample.map((row, k) => (
+                    <tr key={k} className="text-slate-300">
+                      <td className="px-2 py-1.5 text-slate-500">{row.row_no}</td>
+                      <td className="px-2 py-1.5 font-mono text-[11px]">{row.transaction_id || '—'}</td>
+                      <td className="px-2 py-1.5 truncate max-w-32">{row.vendor || '—'}</td>
+                      <td className="px-2 py-1.5 text-right font-mono">{row.amount === null ? '—' : fmt(row.amount)}</td>
+                      <td className="px-2 py-1.5 text-[10px] text-slate-400">{row.reasons.join(' · ')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[10px] text-slate-500">
+          {isIa ? (
+            <span className="px-2 py-0.5 rounded-full bg-cyan-950/60 border border-cyan-800 text-cyan-300">
+              justificação por IA · {provLabel}
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-slate-400">
+              justificação determinística (IA indisponível)
+            </span>
+          )}
+          <span>· a seleção de linhas é sempre determinística (nunca sai da IA)</span>
+          <button onClick={onRun} disabled={loading}
+            className="ml-auto text-[11px] text-slate-400 hover:text-cyan-300 underline underline-offset-2">
+            Regenerar
+          </button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 export default function AutoTab({ onAskCopilot, onGoImport }: {
   onAskCopilot: (file: File) => void
   onGoImport: () => void
@@ -155,15 +556,95 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
   const [alertStates, setAlertStates] = useState<Record<string, string>>({})
   const [alertBusy, setAlertBusy] = useState('')
   const [alertErr, setAlertErr] = useState('')
+  const [nar, setNar] = useState<AiNarrative | null>(null)
+  const [narLoading, setNarLoading] = useState(false)
+  const [recNar, setRecNar] = useState<AiNarrative | null>(null)
+  const [recNarLoading, setRecNarLoading] = useState(false)
+  const [cmpNar, setCmpNar] = useState<AiNarrative | null>(null)
+  const [cmpNarLoading, setCmpNarLoading] = useState(false)
+  const [aiIns, setAiIns] = useState<AiInsightsResult | null>(null)
+  const [aiInsLoading, setAiInsLoading] = useState(false)
+  const [aiQual, setAiQual] = useState<AiQualityResult | null>(null)
+  const [aiQualLoading, setAiQualLoading] = useState(false)
+  const [aiSmp, setAiSmp] = useState<AiSamplingResult | null>(null)
+  const [aiSmpLoading, setAiSmpLoading] = useState(false)
+  const [smpSize, setSmpSize] = useState(15)
+  const [smpSeed, setSmpSeed] = useState(7)
   const inputRef = useRef<HTMLInputElement>(null)
   const recInputRef = useRef<HTMLInputElement>(null)
   const cmpInputRef = useRef<HTMLInputElement>(null)
+
+  const fetchNarrative = async (
+    kind: 'auto' | 'reconcile' | 'compare',
+    fields: [string, string | Blob][],
+    set: (n: AiNarrative | null) => void,
+    setLoadingNar: (b: boolean) => void,
+  ) => {
+    setLoadingNar(true); set(null)
+    try {
+      const body = new FormData()
+      body.append('kind', kind)
+      for (const [k, v] of fields) body.append(k, v)
+      const r = await apiFetch('/excel/ai/narrative', { method: 'POST', body })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
+      set(data)
+    } catch {
+      set({ available: false, kind, text: '', provider: '', model: '', latency_ms: 0 })
+    } finally { setLoadingNar(false) }
+  }
+
+  const fetchInsights = async (f: File) => {
+    setAiInsLoading(true)
+    try {
+      const body = new FormData()
+      body.append('file', f)
+      const r = await apiFetch('/excel/ai/insights', { method: 'POST', body })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
+      setAiIns(data)
+    } catch {
+      setAiIns({ engine: 'regras', summary: 'IA indisponível neste momento — os insights determinísticos do motor continuam acima.', insights: [], provider: '', model: '', latency_ms: 0, rows: 0 })
+    } finally { setAiInsLoading(false) }
+  }
+
+  const fetchQuality = async (f: File) => {
+    setAiQualLoading(true)
+    try {
+      const body = new FormData()
+      body.append('file', f)
+      const r = await apiFetch('/excel/ai/quality', { method: 'POST', body })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
+      setAiQual(data)
+    } catch {
+      setAiQual({ engine: 'regras', summary: 'IA indisponível neste momento — o perfil determinístico de qualidade continua disponível nos checks acima.', findings: [], provider: '', model: '', latency_ms: 0, rows: 0, clean_score: 0 })
+    } finally { setAiQualLoading(false) }
+  }
+
+  const fetchSampling = async (f: File) => {
+    setAiSmpLoading(true)
+    try {
+      const body = new FormData()
+      body.append('file', f)
+      body.append('size', String(smpSize || 15))
+      body.append('seed', String(smpSeed || 7))
+      const r = await apiFetch('/excel/ai/sampling', { method: 'POST', body })
+      const data = await r.json()
+      if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
+      setAiSmp(data)
+    } catch {
+      setAiSmp(null)
+    } finally { setAiSmpLoading(false) }
+  }
 
   const analyze = async (f: File) => {
     setLoading(true); setError(''); setResult(null); setRec(null)
     setImportMsg(''); setDossMsg(''); setRecFileB(null)
     setCmp(null); setCmpFileB(null); setCmpError('')
     setAlertStates({}); setAlertErr('')
+    setRecNar(null); setCmpNar(null); setAiIns(null)
+    setAiQual(null); setAiSmp(null)
     try {
       const fd = new FormData(); fd.append('file', f)
       const r = await apiFetch('/excel/auto', { method: 'POST', body: fd })
@@ -171,6 +652,8 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
       if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
       setResult(data)
     } catch (e: any) { setError(e.message) } finally { setLoading(false) }
+    // Comentário IA em paralelo (não bloqueia a análise)
+    fetchNarrative('auto', [['file', f]], setNar, setNarLoading)
   }
 
   const onDrop = (e: React.DragEvent) => {
@@ -252,6 +735,11 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
       if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
       setRec(data)
     } catch (e: any) { setRecError(e.message) } finally { setRecLoading(false) }
+    // Comentário IA da reconciliação em paralelo
+    const fields: [string, string | Blob][] = [['file_a', file]]
+    if (useDb) fields.push(['use_db_b', '1'])
+    else if (fileB) fields.push(['file_b', fileB])
+    fetchNarrative('reconcile', fields, setRecNar, setRecNarLoading)
   }
 
   const doRecReport = async () => {
@@ -276,6 +764,9 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
       if (!r.ok) throw new Error(data.error || `Erro ${r.status}`)
       setCmp(data)
     } catch (e: any) { setCmpError(e.message) } finally { setCmpLoading(false) }
+    // Comentário IA da comparação em paralelo
+    fetchNarrative('compare', [['file_a', file], ['file_b', cmpFileB]],
+      setCmpNar, setCmpNarLoading)
   }
 
   const doCmpReport = async () => {
@@ -479,6 +970,23 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
             </Card>
           </div>
 
+          {/* Comentário do Auditor (IA — Nemotron via NVIDIA NIM) */}
+          <NarrativeCard nar={nar} loading={narLoading} title="Comentário do Auditor (IA)" />
+
+          {/* Insights IA (Nemotron sobre a evidência dos motores) */}
+          <InsightsCard res={aiIns} loading={aiInsLoading}
+            onRun={() => file && fetchInsights(file)} />
+
+          {/* Qualidade de Dados IA (perfil coluna a coluna + parecer Nemotron) */}
+          <QualityCard res={aiQual} loading={aiQualLoading}
+            onRun={() => file && fetchQuality(file)} />
+
+          {/* Amostragem IA (amostra determinística seed + justificação Nemotron) */}
+          <SamplingCard res={aiSmp} loading={aiSmpLoading}
+            size={smpSize} seed={smpSeed}
+            onSize={setSmpSize} onSeed={setSmpSeed}
+            onRun={() => file && fetchSampling(file)} />
+
           {/* Top fornecedores */}
           {result.top_vendors.length > 0 && (
             <Card className="bg-slate-900 border-slate-800">
@@ -612,6 +1120,7 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
                       </p>
                     ))}
                   </div>
+                  <NarrativeCard nar={recNar} loading={recNarLoading} title="Comentário do Auditor (IA) — reconciliação" />
                   <button onClick={doRecReport} disabled={recLoading}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50">
                     <FileDown className="w-3.5 h-3.5" /> Descarregar relatório de reconciliação
@@ -721,6 +1230,7 @@ export default function AutoTab({ onAskCopilot, onGoImport }: {
                       </p>
                     ))}
                   </div>
+                  <NarrativeCard nar={cmpNar} loading={cmpNarLoading} title="Comentário do Auditor (IA) — comparação" />
                   <button onClick={doCmpReport} disabled={cmpLoading}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50">
                     <FileDown className="w-3.5 h-3.5" /> Descarregar relatório comparativo

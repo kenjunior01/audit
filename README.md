@@ -71,7 +71,64 @@ resumo executivo gerado por IA; sem LLM, usa texto determinístico em PT.
 
 Conversa em português ou inglês: *"mostra o top 10 fornecedores por valor"*, *"adiciona uma coluna com o mês"*.
 Responde com transformação aplicada + pré-visualização + **fórmulas prontas a copiar (PT e EN)** e gera um
-workbook auto-atualizável (`tblDados` + KPIs vivos + folha de fórmulas).
+workbook auto-atualizável (`tblDados` + KPIs vivos + folha de fórmulas). O motor do Copiloto é a **cadeia
+de IA da plataforma**: NVIDIA NIM **Nemotron** (credencial encriptada na BD, slot `text` do AI Control
+Plane) → motor clássico (Ollama/openai-compatible) → regras determinísticas. O chip na resposta mostra
+sempre o motor usado ("IA · Nemotron (NVIDIA NIM)" / "IA · Ollama/…" / "regras") — sem motor configurado,
+o Excel Studio continua 100% funcional.
+
+### Comentário do Auditor (IA) — narrativas de auditoria no Excel Studio
+
+Os resultados **determinísticos** do Excel Auto (qualidade, risco, duplicados,
+fraccionamento, Benford, concentração), da **Reconciliação** (match rate, órfãos,
+diferenças) e da **Análise Comparativa** (deltas A→B, fornecedores novos/desaparecidos,
+documentos repetidos) são interpretados por IA — cadeia Nemotron → motor clássico —
+num comentário de auditoria com recomendações concretas:
+
+- **No ecrã**: card "Comentário do Auditor (IA)" no Excel Studio › Auto (análise,
+  reconciliação e comparação), com chip do motor + latência; a busca por IA corre em
+  paralelo e nunca bloqueia a análise (sem motor → nota discreta).
+- **No workbook**: os relatórios de 1 clique (Relatório Auto, Dossiê de Auditoria,
+  Reconciliação, Comparação) ganham a folha **"Comentário IA"** com o texto e a
+  identificação do motor (trilha de auditoria). Passar `ai=0` no POST desliga por pedido.
+- **Endpoint**: `POST /excel/ai/narrative` (`kind=auto|reconcile|compare`) devolve
+  `{available, text, provider, model, latency_ms}` — degradação graciosa garantida
+  (`available=false`), nunca derruba o fluxo. Timeout configurável:
+  `AUDIT_AI_NARRATIVE_TIMEOUT` (60 s por omissão).
+
+Princípio de factualidade: o prompt só contém factos calculados pelos motores — a IA
+interpreta, nunca inventa números.
+
+### Insights IA + Fórmula IA + Qualidade IA + Amostragem IA (Excel Studio × Nemotron)
+
+Sobre o mesmo princípio (evidência determinística → Nemotron interpreta → rede de
+segurança determinística com a MESMA estrutura; nunca falha), o Excel Studio tem
+quatro capacidades IA — todas `POST` com `file` (multipart) ou `use_db=1`:
+
+- **Insights IA** — `POST /excel/ai/insights`: Benford, duplicados, concentração de
+  fornecedores, valores redondos, weekend, materialidade → parecer `{summary,
+  insights[]}` com severidades coeridas (aliases PT/EN); `focus` prioriza o tema
+  do auditor. Sem motor → análise determinística (`engine='regras'`).
+- **Fórmula IA** — `POST /excel/ai/formula`: linguagem natural → fórmula real
+  PT-PT (`;`) + EN (`,`) consciente das colunas REAIS do ficheiro; colunas
+  fantasmas vêm sinalizadas em `warnings`; fallback pack semântico.
+- **Qualidade de Dados IA** — `POST /excel/ai/quality`: perfil coluna a coluna
+  (nulos por coluna, tipos mistos no Valor, datas não convertíveis/futuras,
+  espaços, variantes de escrita por acento/caixa, ids repetidos, negativos/zero,
+  multi-moeda) → parecer `{summary, findings[{title,severity,column,body,
+  evidence}]}`. A **nota de qualidade `clean_score` 0-100 é sempre calculada
+  dos sinais medidos — nunca pela IA**. Card "Qualidade de Dados IA" no
+  separador Auto, com badge da nota e chips de severidade.
+- **Amostragem IA** — `POST /excel/ai/sampling`: a **amostra é 100%
+  determinística e reprodutível (seed)** — baldes obrigatórios (acima da
+  materialidade, duplicados, weekend, valores redondos) + aleatório estratificado
+  com `random.Random(seed)`; a IA só escreve a justificação da estratégia e notas
+  de trabalho de campo, **nunca escolhe linhas**. Devolve `{sample[{row_no, ids,
+  vendor, amount, reasons}], buckets, coverage_rows_pct, coverage_value_pct}`.
+  Card "Amostragem IA" com tamanho/seed ajustáveis e tabela da amostra.
+
+Timeouts: `AUDIT_AI_INSIGHTS_TIMEOUT` (45 s por omissão) para os quatro endpoints.
+Nenhum acede à rede sem motor configurado — tudo cai na rede determinística.
 
 ### Copiloto Global — suporte em 3 camadas
 
